@@ -17,6 +17,7 @@ import (
 	"syscall"
 	"time"
 
+	"coordinator/internal/acceptance"
 	"coordinator/internal/launcher"
 	"coordinator/internal/lifecycle"
 	"coordinator/internal/protocol"
@@ -31,6 +32,7 @@ type completion struct {
 }
 type operation struct{ cancel context.CancelFunc }
 type runtime struct {
+	validation     *acceptance.Control
 	cfg            protocol.Config
 	builder        launcher.Builder
 	store          *store.Store
@@ -54,6 +56,7 @@ type runtime struct {
 	launchCount    int
 	workerStarted  bool
 	waitMarked     bool
+	checkStarted   bool
 	failedChecks   int
 	trace          *os.File
 	traceAttempted bool
@@ -91,6 +94,13 @@ func Run(c protocol.Config, executable string, out, diagnostics io.Writer) int {
 	r.fs = fs
 	defer fs.Close()
 	r.live = map[string]bool{}
+	control, e := acceptance.Open(os.Getenv("SKIFF_ACCEPTANCE_CONTROL"), c.Generation, c.Nodes)
+	if e != nil {
+		fmt.Fprintln(diagnostics, e)
+		return 2
+	}
+	r.validation = control
+	defer control.Close()
 	defer close(r.quit)
 	r.builder = launcher.Builder{Config: c, Dispatcher: filepath.Join(filepath.Dir(c.ScriptPath), "skiff-launcher.sh"), Encoder: executable, Environment: append(append(os.Environ(), "SKIFF_PREFLIGHT_CHECKED_JOB="), "SKIFF_COORDINATOR_PROBE_ROUTES="+map[bool]string{true: "1", false: "0"}[c.ProbeRoutes])}
 	signalsCtx, stopSignals := context.WithCancel(context.Background())
@@ -278,6 +288,18 @@ func (r *runtime) completion(a lifecycle.Action, e error) completion {
 	return x
 }
 func (r *runtime) execute(ctx context.Context, a lifecycle.Action, b launcher.Builder) completion {
+	if e := r.validation.BeforeLaunch(ctx, a); e != nil {
+		return r.completion(a, e)
+	}
+	if injected, e := r.validation.UnknownCleanup(a); injected {
+		if e == nil {
+			e = fmt.Errorf("acceptance: cleanup observation deliberately unavailable")
+		}
+		x := r.completion(a, e)
+		x.result.Outcome = lifecycle.Unknown
+		return x
+	}
+
 	switch a.Kind {
 	case lifecycle.ValidateRequest:
 		return r.completion(a, r.cfg.Validate())
@@ -304,6 +326,18 @@ func (r *runtime) execute(ctx context.Context, a lifecycle.Action, b launcher.Bu
 			x.result.ExitCode = 0
 		}
 		return x
+	case lifecycle.InspectCleanup:
+		// The host publishes this generation-fenced receipt only after stopping
+		// its bubble. Read shared evidence before asking for another transport:
+		// Slurm may already reject new steps during plain job cancellation.
+		bubble, e := b.Bubble(a.Node)
+		if e == nil {
+			if acknowledged, e := r.store.Acknowledged(bubble, a.Node, false); e == nil && acknowledged {
+				x := r.completion(a, nil)
+				x.result.Detail = "matching shared host cleanup acknowledgement"
+				return x
+			}
+		}
 	case lifecycle.RemoveGeneration:
 		e := r.store.RemoveLegacy()
 		if e == nil {

@@ -23,13 +23,14 @@ func run(args []string, out, diagnostics io.Writer) int {
 	}
 	if len(args) == 1 && args[0] == "version" {
 		if e := json.NewEncoder(out).Encode(struct {
-			Version  string `json:"version"`
-			Commit   string `json:"git_commit"`
-			Built    string `json:"build_time"`
-			Protocol int    `json:"protocol"`
-			OS       string `json:"os"`
-			Arch     string `json:"arch"`
-		}{buildVersion, gitCommit, buildTime, protocol.Version, runtime.GOOS, runtime.GOARCH}); e != nil {
+			Version    string `json:"version"`
+			Commit     string `json:"git_commit"`
+			Built      string `json:"build_time"`
+			Protocol   int    `json:"protocol"`
+			Acceptance int    `json:"acceptance_gates"`
+			OS         string `json:"os"`
+			Arch       string `json:"arch"`
+		}{buildVersion, gitCommit, buildTime, protocol.Version, 1, runtime.GOOS, runtime.GOARCH}); e != nil {
 			return 1
 		}
 		return 0

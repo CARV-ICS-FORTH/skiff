@@ -321,7 +321,7 @@ fi
 echo "Waiting for controller credentials for $SKIFF_JOB_INSTANCE..."
 CA_TIMEOUT=${SKIFF_BOOTSTRAP_TIMEOUT:-300}
 CA_STARTED=$SECONDS
-skiff_timing_event shared_ca_wait_started
+skiff_timing_event shared_ca_wait_started "generation=$SKIFF_JOB_INSTANCE"
 while true; do
     CA_STATUS=0
     skiff_bootstrap_poll "$SKIFF_BOOTSTRAP_DIR" "$((SECONDS - CA_STARTED))" "$CA_TIMEOUT" || CA_STATUS=$?

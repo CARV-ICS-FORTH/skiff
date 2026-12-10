@@ -171,7 +171,16 @@ func (r *runtime) actionTiming(a lifecycle.Action) {
 	case lifecycle.ProbeRoute:
 		r.timing("node_network_probe_started", "node="+a.Node)
 	case lifecycle.CheckNode:
+		if !r.checkStarted {
+			r.checkStarted = true
+			r.timing("node_preflight_started", fmt.Sprintf("mode=full nodes=%d concurrency=%d", len(r.cfg.Nodes), r.cfg.Concurrency))
+		}
 		r.timing("node_check_started", "node="+a.Node)
+	case lifecycle.AcquireOwnership:
+		if r.checkStarted {
+			// Only the reducer can cross this barrier after all checks passed.
+			r.timing("node_preflight_finished", "mode=full")
+		}
 	case lifecycle.Launch:
 		bubble, _ := r.builder.Bubble(a.Node)
 		if bubble == 1 {
