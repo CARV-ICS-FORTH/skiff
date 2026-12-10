@@ -134,7 +134,9 @@ skiff_launch_run() {
 # The step of a node's bubble: the node's CPUs and GPUs (what the pods can use).
 skiff_launch_bubble() {
     # shellcheck disable=SC2046 # (step_cpus and step_gpus are one option or nothing)
-    exec srun --nodes=1 -w "$1" --exclusive $(step_cpus "$1") $(step_gpus "$1") bash "$SKIFF_SCRIPT" bubble "$2"
+    exec srun --nodes=1 -w "$1" --exclusive $(step_cpus "$1") $(step_gpus "$1") \
+        env "SKIFF_BUBBLE_OWNER=$SKIFF_JOB_INSTANCE:$2" "SKIFF_BUBBLE_WRAPPER=$SKIFF_JOB_INSTANCE:$2" \
+        bash "$SKIFF_SCRIPT" bubble "$2"
 }
 
 # Tell the bubbles to stop, as a signal to the tasks of their steps and not to srun: a SIGTERM

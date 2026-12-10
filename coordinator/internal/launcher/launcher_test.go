@@ -92,6 +92,10 @@ exec /bin/bash "$@"
 while [ "${1:-}" = -o ]; do shift 2; done
 host=$1; shift
 [ "$host" != unreachable ] || exit 255
+if [ "${SKIFF_TEST_SSH_AGENT_REQUIRED:-}" = 1 ]; then
+    [ "${SSH_AUTH_SOCK:-}" = "$HOME/test agent.sock" ] || exit 255
+    case "$*" in *SSH_AUTH_SOCK*) exit 99 ;; esac
+fi
 exec env -i HOME="$HOME" PATH="$PATH" /bin/bash -c "$*"
 `, 0700)
 	write(t, filepath.Join(bin, "scontrol"), `#!/bin/bash
@@ -248,6 +252,14 @@ func TestManagedLaunchAndGracefulStop(t *testing.T) {
 	for _, mode := range []string{"local", "ssh", "slurm"} {
 		t.Run(mode, func(t *testing.T) {
 			f := fixtureBuilder(t, mode)
+			f.b.Environment = append(f.b.Environment, "SSH_AUTH_SOCK="+filepath.Join(f.home, "test agent.sock"))
+			if mode == "ssh" {
+				f.b.Environment = append(f.b.Environment, "SKIFF_TEST_SSH_AGENT_REQUIRED=1")
+				probe := f.invoke(t, action(3, lifecycle.DiscoverController, "controller"))
+				if probe.Result.Outcome != lifecycle.Success {
+					t.Fatal("SSH discovery failed with agent credentials", probe)
+				}
+			}
 			node := "controller"
 			bubble := 1
 			if mode != "local" {
@@ -256,6 +268,13 @@ func TestManagedLaunchAndGracefulStop(t *testing.T) {
 			}
 			a := action(1, lifecycle.Launch, node)
 			s := f.spec(t, a)
+			if mode != "ssh" {
+				for _, item := range s.Env {
+					if strings.HasPrefix(item, "SSH_AUTH_SOCK=") {
+						t.Fatal("SSH agent leaked into non-SSH launch")
+					}
+				}
+			}
 			rd, wr, e := os.Pipe()
 			if e != nil {
 				t.Fatal(e)

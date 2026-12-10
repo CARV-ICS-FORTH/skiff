@@ -197,9 +197,13 @@ bash skiff.sh start host1 host2 host3
 
 They must share your home (where `~/.skiff` is, at the same path), and reach one another with ssh as you, **without a password or a question**: your key authorized, and each machine's host key known to the others (`ssh host1 true` from each must just work). `start` tries each first and says which it cannot reach. Everything a node runs is started on it over ssh: its check, and its bubble, whose output goes to the job's output through the ssh and to `~/.skiff/launcher/` while the job runs (kept there after a job that failed, or whose bubble had to be killed, which the job's output then says). A machine that stops answering is noticed within a minute, and ends the cluster, as a node failure ends a Slurm job.
 
+Hosts that run `skiff.sh start` or `skiff.sh stop` need `flock`, and the shared
+filesystem must honor file locks across those hosts. Skiff keeps
+`~/.skiff/.launcher.lock` in place across generations.
+
 The cluster has one node per machine (with no hosts, this one) and **assumes the machines are yours alone**, as a Slurm job's nodes are the job's: each node advertises all its machine's CPUs and memory (less where the site limits your processes with a cgroup: then that limit) and all its NVIDIA GPUs, and the fixed ports (TCP 6443 and 10250, UDP 8472) must be free, which the check says when they are not. Nothing keeps other users' processes away from the cluster's or the pods from theirs. The API server, the kubelet's port and the node ports of NodePort Services listen on the machines' addresses, for everyone who can reach them (the API and the kubelet need the cluster's credentials, a NodePort Service whatever it asks for itself), and so do the overlay's UDP port, which takes only what comes from the addresses of the cluster's nodes and carries the job's random secret (the overlay is not encrypted), and the host ports of the direct path, which answer only with the cluster's key; a machine cannot reach its own node ports (see [plaid/README.md](plaid/README.md)), only the other machines'.
 
-It runs until it is stopped, with no time limit, or until something fails: as with a Slurm job, a bubble or a daemon that ends takes the cluster with it, and the cause is recorded ([When a job ends unexpectedly](#when-a-job-ends-unexpectedly)). If its supervisor (the process `start` left in the background) is killed, or its machine is lost, the cluster notices within a minute, stops its pods and ends; `status` then says the supervisor is gone, and the next `start` clears what it left. There is one cluster per user, whichever way it was started: a running Slurm job of yours refuses `start`, and a running cluster of `start` refuses a Slurm job (they share `~/.skiff`).
+It runs until it is stopped, with no time limit, or until something fails: as with a Slurm job, a bubble or a daemon that ends takes the cluster with it, and the cause is recorded ([When a job ends unexpectedly](#when-a-job-ends-unexpectedly)). If its supervisor (the process `start` left in the background) is killed, or its machine is lost, the cluster notices within a minute and starts shutting down. `status` then says the supervisor is gone. If the startup claim is retained, see [Stopping the cluster](#stopping-the-cluster) before starting again. There is one cluster per user, whichever way it was started: a running Slurm job of yours refuses `start`, and a running cluster of `start` refuses a Slurm job (they share `~/.skiff`).
 
 **Logging out.** Some sites stop every process of a user who logs out (systemd-logind's `KillUserProcesses`): the cluster goes with them, and `start` warns when the machine is set up so; stay logged in while you need the cluster, or ask the administrator to exclude you (`KillExcludeUsers`). Sites that stop long-running processes on their login machines stop the cluster as well: start it where long-running work is allowed.
 
@@ -261,6 +265,7 @@ sbatch --nodes=2 --export=ALL,SKIFF_POD_CIDR=10.200.0.0/16,SKIFF_SERVICE_CIDR=10
 | `SKIFF_DIRECT_PORT_BASE` | `20000` | The first of the 4096 ports of each node's network that the servers of the direct path listen at (below the ephemeral ports, 32768 and up); a pod's is the base + 16 * its address in the node's /24 + its port's slot: the port mod 16, or, for a port that shares its remainder with a lower one of the pod's `direct-listen-ports`, a remainder that none of them has (see `plaid/README.md`). Needs a pod network of at most a /24 per node |
 | `SKIFF_STARTUP_CONCURRENCY` | `8` | Maximum concurrent route probes and full preflight checks (separate phases), from 1 to 64; `1` runs each phase serially; does not limit long-lived bubbles |
 | `SKIFF_BOOTSTRAP_TIMEOUT` | `300` | Credential bootstrap budget in seconds, from 1 to 9999; shared by supervisor and bubbles |
+| `SKIFF_IMAGE_PREPARE_TIMEOUT` | `600` | Image preparation budget in seconds, from 1 to 86400, including conversion of missing or stale SIFs |
 | `SKIFF_PREFLIGHT` | `off` | Startup environment diagnostics: `full` checks every node before launch; explicit `skiff.sh check` always runs full diagnostics |
 | `SKIFF_TMP_DIR` | `/tmp/.skiff.<uid>` | The node's scratch directory (see [Directories](#directories)) |
 
@@ -381,10 +386,15 @@ The cache knows an image by the reference exactly as the pod spec writes it (`ng
 
 End the job with `scancel --batch --signal=TERM <job ID>` (Slurm itself does the same a minute before the time limit; without Slurm, `skiff.sh stop`): every pod is stopped by its own termination sequence (its `preStop` hook, `SIGTERM`, its grace period, at most 20 s) and then the cluster goes. A plain `scancel` signals every process of the job at once and Slurm kills what is left after 30 s: the pods get `SIGTERM` at the same time as the daemons (a test pod's handler did finish its work), but their `preStop` hooks are not run first and nothing is ordered. Either way, the claims and the data of the job are not deleted.
 
-`stop` reports unconfirmed cleanup as an error when the matching generation's
-cleanup receipt is missing or uncertain. Keep the job output and retained
-`startup-owner`; verify every bubble stopped before recovering the claim.
+If the supervisor exits with unconfirmed cleanup, retry `skiff.sh stop` after
+the remaining hosts finish. This also applies after a Slurm job ends. `stop`
+releases the retained generation when it can verify every outstanding host
+receipt recorded by the supervisor. If the supervisor could not save a recovery
+record or `stop` still reports unconfirmed cleanup, keep the job output and
+`startup-owner` for investigation.
 Do not replace scripts/tools/images or retarget shared state while a cluster runs.
+If the instances stopped but pod drain could not be verified, `stop` reports a
+separate warning. Slurm jobs record the warning in the job output.
 
 ## When a job ends unexpectedly
 

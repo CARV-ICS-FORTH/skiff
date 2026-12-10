@@ -30,25 +30,25 @@ remote_run() {
         *) return 2 ;;
     esac
 }
-# Parent commands validate the generation before changing lease/instance state.
-# Cleanup success requires the production host acknowledgement, not a zero
-# status from instance stop or the disappearance of an SSH connection.
-cleanup_command='source "$1"; shift; expected=$1; bubble=$2; node=$3; operation=$4
+# Inspect uses the original host receipt. Sweep can also return fresh evidence
+# from this host when that receipt is missing.
+cleanup_command='source "$1" || exit 1; shift; expected=$1; bubble=$2; node=$3; operation=$4; sweep_wait=$5
 [ "$(cat "$SKIFF_STATE_DIR/startup-owner/instance" 2>/dev/null)" = "$expected" ] || exit 1
 SKIFF_JOB_INSTANCE=$expected; skiff_bootstrap_path "$SKIFF_STATE_DIR" || exit 1
-if [ "$operation" = sweep ]; then
-    status=0; err=$(apptainer instance stop "bubble$bubble" 2>&1 >/dev/null) || status=$?
-    if [ "$status" -ne 0 ]; then
-        case "$err" in *"no instance found"*) : ;; *) printf "WARNING: the last sweep could not stop the bubble\x27s instance bubble%s on %s (apptainer instance stop bubble%s: %s); it may still be running there\n" "$bubble" "$(hostname)" "$bubble" "$(printf "%s\n" "$err" | sed -n 1p)" ;; esac
-        exit "$status"
-    fi
-fi
-skiff_cleanup_confirmed "$SKIFF_BOOTSTRAP_DIR" "$bubble" "$node" || exit 1
-cat "$SKIFF_BOOTSTRAP_DIR/cleanup/$bubble"'
+if skiff_cleanup_confirmed "$SKIFF_BOOTSTRAP_DIR" "$bubble" "$node"; then
+    cat "$SKIFF_BOOTSTRAP_DIR/cleanup/$bubble"
+elif [ "$operation" = sweep ]; then
+    skiff_sweep_bubble "$bubble" "$node" "$sweep_wait"
+else
+    exit 1
+fi'
+unset SKIFF_BUBBLE_OWNER SKIFF_BUBBLE_WRAPPER
 if [ "$operation" = launch ]; then
     if [ "$bubble" = 1 ]; then export SKIFF_ROLE=controller; else export SKIFF_ROLE=node; fi
     case "$launcher" in
-        local) exec bash "$SKIFF_SCRIPT" bubble "$bubble" ;;
+        local)
+            SKIFF_BUBBLE_OWNER="$SKIFF_JOB_INSTANCE:$bubble" SKIFF_BUBBLE_WRAPPER="$SKIFF_JOB_INSTANCE:$bubble" \
+                exec bash "$SKIFF_SCRIPT" bubble "$bubble" ;;
         ssh) _skiff_ssh "$node" bash -c "$(_skiff_ssh_bubble_script "$bubble")"; exit $? ;;
         slurm) skiff_launch_bubble "$node" "$bubble" ;;
         *) exit 2 ;;
@@ -85,7 +85,10 @@ case "$operation" in
             : > "$work/raw"
         fi ;;
     inspect_cleanup|sweep)
-        remote_run bash -c "$cleanup_command" _ "$SKIFF_SCRIPT" "$SKIFF_JOB_INSTANCE" "$bubble" "$node" "$operation" > "$work/raw" || status=$? ;;
+        # Leave time in the adapter's 30-second budget for the final host check.
+        sweep_wait=0
+        [ "$launcher" != ssh ] || sweep_wait=20
+        remote_run bash -c "$cleanup_command" _ "$SKIFF_SCRIPT" "$SKIFF_JOB_INSTANCE" "$bubble" "$node" "$operation" "$sweep_wait" > "$work/raw" || status=$? ;;
     *) echo "unsupported adapter operation: $operation" >&2; exit 2 ;;
 esac
 cat "$work/raw"

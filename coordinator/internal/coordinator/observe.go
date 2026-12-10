@@ -4,6 +4,7 @@ import (
 	"coordinator/internal/lifecycle"
 	"crypto/rand"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -26,7 +27,43 @@ func (r *runtime) leaseInterval() time.Duration {
 	}
 	return time.Duration(n) * time.Second
 }
+
+// The shell's stale-record removal takes the same lock. Keep the lock file
+// in place so every process locks the same inode across launcher generations.
+func (r *runtime) withLauncherLock(action func() error) error {
+	lock, err := r.fs.OpenFile(".launcher.lock", os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0600)
+	if err != nil {
+		return fmt.Errorf("open launcher lock: %w", err)
+	}
+	defer lock.Close()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		err = syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+		if err == nil {
+			return action()
+		}
+		if (err != syscall.EWOULDBLOCK && err != syscall.EINTR) || !time.Now().Before(deadline) {
+			return fmt.Errorf("lock launcher record: %w", err)
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+}
+
+func (r *runtime) ownsLauncherRecord() bool {
+	b, err := r.readMetadata("launcher/cluster")
+	return err == nil && strings.Contains("\n"+string(b), "\ngeneration="+r.cfg.Generation+"\n")
+}
+
 func (r *runtime) renewLease() error {
+	return r.withLauncherLock(func() error {
+		if !r.ownsLauncherRecord() {
+			return fmt.Errorf("launcher record no longer belongs to generation %s", r.cfg.Generation)
+		}
+		return r.writeLease()
+	})
+}
+
+func (r *runtime) writeLease() error {
 	f, e := r.fs.OpenFile("launcher/"+r.job()+".lease", os.O_CREATE|os.O_TRUNC|os.O_WRONLY|syscall.O_NOFOLLOW, 0600)
 	if e != nil {
 		return e
@@ -66,20 +103,28 @@ func (r *runtime) createRecord() error {
 	if closeErr != nil {
 		return closeErr
 	}
-	if e = r.fs.Link(tmp, "launcher/cluster"); e != nil {
-		return fmt.Errorf("another cluster has a launcher record: %w", e)
-	}
-	r.record = true
-	return r.renewLease()
+	return r.withLauncherLock(func() error {
+		if e := r.fs.Link(tmp, "launcher/cluster"); e != nil {
+			return fmt.Errorf("another cluster has a launcher record: %w", e)
+		}
+		r.record = true
+		return r.writeLease()
+	})
 }
 func (r *runtime) finishRecord() {
 	if !r.record {
 		return
 	}
-	b, e := r.readMetadata("launcher/cluster")
-	if e == nil && strings.Contains(string(b), "\ngeneration="+r.cfg.Generation+"\n") {
-		r.fs.Remove("launcher/cluster")
-		r.fs.Remove("launcher/" + r.job() + ".lease")
+	err := r.withLauncherLock(func() error {
+		if !r.ownsLauncherRecord() {
+			return nil
+		}
+		if err := r.fs.Remove("launcher/" + r.job() + ".lease"); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		if err := r.fs.Remove("launcher/cluster"); err != nil {
+			return err
+		}
 		for i, node := range r.cfg.Nodes {
 			if !r.live[node] {
 				continue
@@ -97,6 +142,10 @@ func (r *runtime) finishRecord() {
 				r.fs.Remove(name)
 			}
 		}
+		return nil
+	})
+	if err != nil {
+		fmt.Fprintln(r.err, "could not remove launcher record:", err)
 	}
 }
 func (r *runtime) cause(detail string, code int) {
@@ -121,6 +170,26 @@ func (r *runtime) cause(detail string, code int) {
 	fmt.Fprintf(r.err, "Shutdown cause: %s (exit %d)\n", detail, code)
 }
 func (r *runtime) writeExit(code int) { r.writeStatus("exit", strconv.Itoa(code)) }
+
+// Record pod drain separately before removing the generation's entrypoint receipts.
+func (r *runtime) recordPodDrain() {
+	var unconfirmed []string
+	for i, node := range r.cfg.Nodes {
+		if !r.live[node] {
+			continue
+		}
+		if confirmed, err := r.store.Acknowledged(i+1, node, true); err != nil || !confirmed {
+			unconfirmed = append(unconfirmed, node)
+		}
+	}
+	if len(unconfirmed) == 0 {
+		r.writeStatus("drain", "confirmed "+r.cfg.Generation)
+		return
+	}
+	fmt.Fprintln(r.err, "WARNING: pod drain is unconfirmed on", strings.Join(unconfirmed, ", "))
+	r.writeStatus("drain", "unconfirmed "+r.cfg.Generation+" "+strings.Join(unconfirmed, " "))
+}
+
 func (r *runtime) writeStatus(suffix, payload string) {
 	dir := "job-results"
 	if r.fs.MkdirAll(dir, 0700) != nil {

@@ -99,15 +99,16 @@ type Event struct {
 }
 
 type Config struct {
-	Generation       string
-	Nodes            []string // controller first; stable order is also dispatch order
-	Concurrency      int
-	ProbeRoutes      bool
-	FullPreflight    bool
-	OperationTimeout time.Duration
-	BootstrapTimeout time.Duration
-	CleanupTimeout   time.Duration
-	PollInterval     time.Duration
+	Generation          string
+	Nodes               []string // controller first; stable order is also dispatch order
+	Concurrency         int
+	ProbeRoutes         bool
+	FullPreflight       bool
+	OperationTimeout    time.Duration
+	ImagePrepareTimeout time.Duration // zero uses OperationTimeout for existing configs
+	BootstrapTimeout    time.Duration
+	CleanupTimeout      time.Duration
+	PollInterval        time.Duration
 }
 
 var generationPattern = regexp.MustCompile(`^[0-9]+-[0-9a-f]{8}$`)
@@ -134,6 +135,9 @@ func (c Config) Validate() error {
 	}
 	// Keeping arithmetic bounded also makes the model's injected clock safe.
 	const max = 24 * time.Hour
+	if c.ImagePrepareTimeout < 0 || c.ImagePrepareTimeout > max {
+		return fmt.Errorf("image preparation timeout must be between zero and 24h")
+	}
 	if c.OperationTimeout > max || c.BootstrapTimeout > max || c.CleanupTimeout > max || c.PollInterval > max {
 		return fmt.Errorf("timeouts must not exceed 24h")
 	}
@@ -193,6 +197,24 @@ func (s State) OwnershipUncertain() bool { return s.ownershipUncertain }
 // OwnsGeneration includes a possibly acquired claim that must be retained.
 // OwnershipUncertain distinguishes it from a confirmed acquisition.
 func (s State) OwnsGeneration() bool { return s.owned }
+
+type CleanupTarget struct {
+	Bubble int    `json:"bubble"`
+	Node   string `json:"node"`
+}
+
+// PendingCleanup identifies each potentially launched bubble whose host
+// cleanup still needs proof. Bubble numbers follow the original node order.
+func (s State) PendingCleanup() []CleanupTarget {
+	targets := make([]CleanupTarget, 0)
+	for i, n := range s.nodes {
+		if n.LaunchID != 0 && !n.Confirmed {
+			targets = append(targets, CleanupTarget{Bubble: i + 1, Node: n.Name})
+		}
+	}
+	return targets
+}
+
 func (s State) Reason() (Reason, bool) {
 	if s.reason == nil {
 		return Reason{}, false

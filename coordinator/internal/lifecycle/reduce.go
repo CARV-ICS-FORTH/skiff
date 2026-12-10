@@ -103,6 +103,9 @@ func (s *State) issue(out *[]Action, k Kind, node string, target uint64) Action 
 	if k != Wait && k != CancelOperation {
 		a.Deadline = s.now + s.config.OperationTimeout
 	}
+	if k == PrepareImages && s.config.ImagePrepareTimeout > 0 {
+		a.Deadline = s.now + s.config.ImagePrepareTimeout
+	}
 	if s.phase == Stopping && a.Deadline > s.cleanupDeadline {
 		a.Deadline = s.cleanupDeadline
 	}
@@ -397,6 +400,11 @@ func (s *State) cleanup(out *[]Action) {
 	if s.phase == CleanupUncertain {
 		return
 	} // late handles are still stopped/waited; no automatic claim release
+	// Keep processing other nodes' cleanup before an uncertain node makes the
+	// supervisor exit. The cleanup deadline still bounds outstanding actions.
+	if len(s.pending) != 0 {
+		return
+	}
 	for _, n := range s.nodes {
 		if n.LaunchID != 0 && (!n.LaunchResolved || !n.Waited || !n.Confirmed) {
 			if n.Uncertain {
@@ -404,9 +412,6 @@ func (s *State) cleanup(out *[]Action) {
 			}
 			return
 		}
-	}
-	if len(s.pending) != 0 {
-		return
 	}
 	if !s.owned {
 		s.phase = Stopped

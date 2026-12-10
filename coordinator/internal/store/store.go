@@ -122,6 +122,10 @@ func (s *Store) owns() error {
 	if !s.acquired || s.released {
 		return ErrNotOwner
 	}
+	return s.checkClaim()
+}
+
+func (s *Store) checkClaim() error {
 	if err := s.directory("startup-owner"); err != nil {
 		return fmt.Errorf("%w: %v", ErrNotOwner, err)
 	}
@@ -234,14 +238,17 @@ func (s *Store) Release() error {
 	if err := s.owns(); err != nil {
 		return err
 	}
-	if err := s.root.Remove("startup-owner/instance"); err != nil {
-		return fmt.Errorf("%w: %v", ErrUncertain, err)
-	}
-	if err := s.root.Remove("startup-owner"); err != nil {
+	// Drop the claim in one operation so an interrupted release leaves either
+	// a readable owner or no owner. Never touch startup-owner after the rename.
+	retired := ".startup-owner-released-" + rand.Text()
+	if err := s.root.Rename("startup-owner", retired); err != nil {
 		return fmt.Errorf("%w: %v", ErrUncertain, err)
 	}
 	s.released = true
 	s.acquired = false
+	s.root.Remove(retired + "/instance")
+	s.root.Remove(retired + "/" + recoveryRecord)
+	s.root.Remove(retired)
 	return nil
 }
 
@@ -289,17 +296,21 @@ func (s *Store) AtomicRecord(name string, b []byte) error {
 	if name == "" || name == "." || filepath.Clean(name) != name || strings.ContainsAny(name, "/\\\x00") {
 		return fmt.Errorf("record name must be a single path component")
 	}
+	return s.atomicRecord(s.bootstrap(), name, b)
+}
+
+func (s *Store) atomicRecord(dir, name string, b []byte) error {
 	if len(b) > limit {
 		return fmt.Errorf("record too large")
 	}
-	if err := s.directory(s.bootstrap()); err != nil {
+	if err := s.directory(dir); err != nil {
 		return err
 	}
 	token := make([]byte, 16)
 	if _, err := rand.Read(token); err != nil {
 		return err
 	}
-	tmp := fmt.Sprintf("%s/.record-%x", s.bootstrap(), token)
+	tmp := fmt.Sprintf("%s/.record-%x", dir, token)
 	f, err := s.root.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 	if err != nil {
 		return err
@@ -311,7 +322,7 @@ func (s *Store) AtomicRecord(name string, b []byte) error {
 	if err := errors.Join(werr, serr, cerr); err != nil {
 		return err
 	}
-	return s.root.Rename(tmp, s.bootstrap()+"/"+name)
+	return s.root.Rename(tmp, dir+"/"+name)
 }
 
 // PrepareLegacy attributes root-level bootstrap artifacts before shell preparation.
