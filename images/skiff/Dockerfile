@@ -52,6 +52,17 @@ RUN --mount=type=cache,target=/root/.go/pkg/mod --mount=type=cache,target=/root/
     GOARCH=${TARGETARCH} make -C plaid build VERSION="${VERSION}" GIT_COMMIT="${GIT_COMMIT}" BUILD_TIME="${BUILD_TIME}" && \
     if readelf -l plaid/bin/plaidd | grep -q 'program interpreter'; then echo "ERROR: plaidd is not static" >&2; exit 1; fi
 
+# The coordinator is independent of the larger runtime modules.
+FROM builder AS coordinator-build
+ARG TARGETARCH
+ARG VERSION=unknown
+ARG GIT_COMMIT=unknown
+ARG BUILD_TIME=unknown
+COPY coordinator/ coordinator/
+RUN --mount=type=cache,target=/root/.cache/go-build \
+    GOOS=linux GOARCH=${TARGETARCH} make -C coordinator build VERSION="${VERSION}" GIT_COMMIT="${GIT_COMMIT}" BUILD_TIME="${BUILD_TIME}" && \
+    ! readelf -l coordinator/bin/skiff-coordinator | grep -q 'program interpreter'
+
 # --- the tools -----------------------------------------------------------------------
 # One relocatable tree: bin/ (apptainer, slirp4netns, socat, kubectl), libexec/apptainer/
 # (its starter and the helpers it runs), lib/ (the shared libraries they need beyond the C
@@ -153,6 +164,9 @@ RUN set -e; mkdir -p "${TOOLS}/lib"; \
     case "$max" in GLIBC_2.34|GLIBC_2.33|GLIBC_2.32|GLIBC_2.3[01]|GLIBC_2.2*|"") ;; *) echo "ERROR: the tools need $max; RHEL 9 has 2.34" >&2; exit 1 ;; esac; \
     "${TOOLS}/bin/apptainer" --version && "${TOOLS}/bin/socat" -V | head -2 && "${TOOLS}/bin/slirp4netns" --version | head -1 && "${TOOLS}/bin/kubectl" version --client
 
+COPY --from=coordinator-build /src/coordinator/bin/skiff-coordinator /opt/skiff/tools/bin/skiff-coordinator
+COPY --from=coordinator-build /src/coordinator/bin/skiff-coordinator.version /opt/skiff/tools/.coordinator-version
+
 # --- the image -----------------------------------------------------------------------
 FROM ${BASE_IMAGE}
 WORKDIR /
@@ -170,7 +184,7 @@ RUN apt-get update && \
 
 # The tools, where the image itself uses them from, too.
 COPY --from=tools /opt/skiff/tools /opt/skiff/tools
-RUN for t in apptainer slirp4netns socat kubectl; do ln -s /opt/skiff/tools/bin/$t /usr/local/bin/$t; done
+RUN for t in apptainer slirp4netns socat kubectl skiff-coordinator; do ln -s /opt/skiff/tools/bin/$t /usr/local/bin/$t; done
 
 # CNI plugins (host-local IPAM plugin used by Plaid)
 ARG TARGETARCH
@@ -213,6 +227,7 @@ RUN ln -s /usr/local/bin/plaidtainer /usr/bin/plaidtainer && \
     mkdir -p /opt/cni/bin && ln -s /usr/local/bin/plaid /opt/cni/bin/plaid
 
 COPY images/skiff/storage.yaml /usr/share/skiff/storage.yaml
+COPY scripts/skiff-bootstrap.sh /usr/local/lib/skiff-bootstrap.sh
 COPY images/skiff/entrypoint.sh /entrypoint.sh
 RUN chmod +x /entrypoint.sh
 

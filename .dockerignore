@@ -3,8 +3,10 @@
 *
 !skifflet
 !plaid
+!coordinator
 !images/skiff/entrypoint.sh
 !images/skiff/storage.yaml
+!scripts/skiff-bootstrap.sh
 
 # Local build outputs and test files inside the allowed directories.
 **/bin

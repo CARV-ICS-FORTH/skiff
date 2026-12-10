@@ -14,7 +14,32 @@ make vet fmt-check check-shell
 
 `make check-shell` runs shellcheck (the builder image's, so one version everywhere; a missing shellcheck is a failure, not a skip) on every script, warnings included except `SC2034`. `test/regression.sh` also runs `test/pipefail-guard.sh`, which fails on a pipeline of a `pipefail` script that ends in a reader that stops early (`grep -q`, `head`, `awk ... exit`): the writer dies of SIGPIPE and the pipeline fails although the answer was there, which once made the supervisor end a job whose bubble was alive. A line that is safe for a reason carries `pipefail-ok` in a comment.
 
-`make test-race` runs both modules' tests with the race detector inside the builder container (the `builder` stage of `images/skiff/Dockerfile`: the pinned Go image on Debian bookworm with a C compiler and shellcheck), as an unprivileged user and on Linux whatever the host is, so the Linux-only tests (terminals, namespaces, process trees, directory modes) run too and are not skipped. The builder's image id and Go version are recorded in the candidate manifest and checked by the qualification. Docker is the only host prerequisite.
+`make test-race` runs all three modules' tests with the race detector inside the builder container (the `builder` stage of `images/skiff/Dockerfile`: the pinned Go image on Debian bookworm with a C compiler and shellcheck), as an unprivileged user and on Linux whatever the host is, so the Linux-only tests (terminals, namespaces, process trees, directory modes) run where the host permits them. Namespace, mount, capability and ptrace checks
+can still skip under host security restrictions; retain those skips as coverage
+limits rather than qualification passes. The builder's image id and Go version are recorded in the candidate manifest and checked by the qualification. Docker is the only host prerequisite.
+
+`test/skiff-preflight-test.sh` exercises off/full/invalid modes, standalone checks,
+job-scoped reuse, supervisor failure aggregation and mandatory port/scratch/tool
+preparation. Launcher and bubble suites cover propagation and real launch paths
+with fake host commands.
+
+`test/skiff-parallel-startup-test.sh` retains production Bash credential,
+publication-rename, acknowledgement, entrypoint and drain tests. The former
+Bash supervisor fixtures were retired with that policy. The Go model/store/
+runner suites cover ownership, cancellation, deadlines, reordered events and
+20-node probe limits. Go integration tests run public local/SSH/Slurm startup
+with real children and stand-in platform/node commands, then replay the actual
+event journals through the pure reducer. Public shell launcher and Slurm suites
+also execute the real Go coordinator, not a replacement coordinator.
+
+Focused checks: `make -C coordinator test test-race vet fmt-check`.
+Shell fixture suites compile their test binary or accept
+`SKIFF_TEST_COORDINATOR_BINARY` on hosts without Go. The VMs can use the matching
+binary already extracted from their image.
+
+`make test` also builds the coordinator and runs `test/skiff-coordinator-tools-test.sh`
+through the production tools extractor. The test accepts a real saved native image
+as an optional third argument.
 
 Some shell regressions require Bash 4 or later. On systems with an older Bash, run the Linux regressions in the controller VM as described below.
 

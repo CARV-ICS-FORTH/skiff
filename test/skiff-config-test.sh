@@ -55,6 +55,9 @@ check "RDMA off" 0 "" 2 -- SKIFF_RDMA=off
 check "an RDMA device" 0 "" 2 -- SKIFF_RDMA_DEVICE=mlx5_0
 check "an RDMA device and port" 0 "" 2 -- SKIFF_RDMA_DEVICE=mlx5_1:2
 
+check "full preflight" 0 "" 2 -- SKIFF_PREFLIGHT=full
+check "invalid preflight" 1 "SKIFF_PREFLIGHT.*not off or full" 2 -- SKIFF_PREFLIGHT=yes
+
 # --- refused, with the reason -----------------------------------------------------
 check "malformed pod CIDR" 1 'SKIFF_POD_CIDR.*not an IPv4 network' 2 -- SKIFF_POD_CIDR=10.244.0.0
 check "pod CIDR with a bad octet" 1 'SKIFF_POD_CIDR.*invalid address' 2 -- SKIFF_POD_CIDR=10.300.0.0/16
@@ -592,7 +595,7 @@ expect "one the user named that others can enter is refused, not changed" "$stat
 chmod 700 "$nodedir/private"
 ln -s "$nodedir/private" "$nodedir/a-link"
 out=$(node_check "$nodedir/fake:$GOOD" "$nodedir/a-link" "" FAKE_OWNER=someoneelse); status=$?
-expect "a link of another user's is refused" "$status:$(grep -c 'belongs to someoneelse' <<< "$out")" "1:1"
+expect "a scratch link is refused before inspecting its owner's directory" "$status:$(grep -c 'must not be a symbolic link' <<< "$out")" "1:1"
 private_download() { # what the commands that write below the two directories do first
     env -i PATH="$1" HOME="$nodedir/h2" SKIFF_TMP_DIR="$nodedir/s2" "${@:2}" "$BASH" -c 'source "$1"; skiff_private_dirs' _ "$repo_dir/scripts/skiff.sh" 2>&1
 }

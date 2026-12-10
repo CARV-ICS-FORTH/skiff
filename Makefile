@@ -31,11 +31,11 @@ BUILD_ARGS = --build-arg VERSION="$(VERSION)" --build-arg GIT_COMMIT="$(GIT_COMM
 
 export GOFLAGS ?= -buildvcs=false
 
-.PHONY: all build build-skifflet build-plaid vet test test-race clean builder image publish publish-check publish-platform publish-index develop e2e-images fmt fmt-check check-shell
+.PHONY: all build build-skifflet build-plaid build-coordinator vet test test-race clean builder image package-scripts publish publish-check publish-platform publish-index develop e2e-images fmt fmt-check check-shell
 
 all: build
 
-build: build-skifflet build-plaid
+build: build-skifflet build-plaid build-coordinator
 
 build-skifflet:
 	@echo "Building skifflet..."
@@ -45,17 +45,23 @@ build-plaid:
 	@echo "Building plaid..."
 	$(MAKE) -C plaid build
 
+build-coordinator:
+	$(MAKE) -C coordinator build VERSION="$(VERSION)" GIT_COMMIT="$(GIT_COMMIT)" BUILD_TIME="$(BUILD_TIME)"
+
 vet:
 	@echo "Running go vet on skifflet..."
 	$(MAKE) -C skifflet vet
 	@echo "Running go vet on plaid..."
 	$(MAKE) -C plaid vet
+	$(MAKE) -C coordinator vet
 
-test:
+test: build-coordinator
 	@echo "Running skifflet tests..."
 	$(MAKE) -C skifflet test
 	@echo "Running plaid tests..."
 	$(MAKE) -C plaid test
+	$(MAKE) -C coordinator test
+	bash test/skiff-coordinator-tools-test.sh coordinator/bin/skiff-coordinator "$(VERSION)"
 	bash test/regression.sh
 
 # The race detector needs cgo and the Linux-only tests (terminals, namespaces, process
@@ -69,14 +75,14 @@ test-race: builder
 		-v "$(CURDIR)":/src \
 		-v skiff-test-go-mod:/home/ubuntu/.go/pkg/mod -v skiff-test-go-build:/home/ubuntu/.cache/go-build \
 		$(IMAGE):builder \
-		sh -c 'make -C skifflet test-race && make -C plaid test-race'
+		sh -c 'make -C skifflet test-race && make -C plaid test-race && make -C coordinator test-race'
 
 fmt:
 	@echo "Formatting Go source files..."
-	gofmt -w skifflet plaid
+	gofmt -w skifflet plaid coordinator
 
 fmt-check:
-	@test -z "$$(gofmt -l skifflet plaid)" || (echo "Unformatted Go files found:" && gofmt -l skifflet plaid && exit 1)
+	@test -z "$$(gofmt -l skifflet plaid coordinator)" || (echo "Unformatted Go files found:" && gofmt -l skifflet plaid coordinator && exit 1)
 
 # Every shell script of the repository, checked by the builder's shellcheck (a missing one
 # is a failure, not a skip). Warnings count, except SC2034 (a variable that is set and not
@@ -113,6 +119,15 @@ image:
 DIST := dist/skiff-$(VERSION)
 DIGESTS := dist/digests-$(VERSION)
 
+# Local, inspectable script staging; no registry calls or publication. The release
+# target adds IMAGE_DIGEST and creates the archive only after publishing images.
+package-scripts:
+	rm -rf $(DIST) $(DIST).tar.gz
+	mkdir -p $(DIST)/scripts
+	cp README.md LICENSE $(DIST)/
+	cp scripts/skiff.sh scripts/skiff-bootstrap.sh scripts/skiff-launcher.sh scripts/skiff.slurm $(DIST)/scripts/
+	echo "$(VERSION)" > $(DIST)/VERSION
+
 publish:
 	$(MAKE) publish-platform PLATFORM=linux/amd64 VERSION=$(VERSION)
 	$(MAKE) publish-platform PLATFORM=linux/arm64 VERSION=$(VERSION)
@@ -137,11 +152,7 @@ publish-index: publish-check
 	docker buildx imagetools create -t $(IMAGE):$(VERSION) \
 		$$(sed -n 's|.*"containerimage.digest": *"\(sha256:[0-9a-f]*\)".*|$(IMAGE)@\1|p' $(DIGESTS)/linux-amd64.json $(DIGESTS)/linux-arm64.json)
 	@echo "Making the package $(DIST).tar.gz..."
-	rm -rf $(DIST) $(DIST).tar.gz
-	mkdir -p $(DIST)/scripts
-	cp README.md LICENSE $(DIST)/
-	cp scripts/skiff.sh scripts/skiff.slurm $(DIST)/scripts/
-	echo "$(VERSION)" > $(DIST)/VERSION
+	$(MAKE) package-scripts VERSION="$(VERSION)"
 	@# (Docker Hub may answer "not found" for a moment after the tag is pushed.)
 	for attempt in 1 2 3 4 5 6 7 8 9 10 11 12; do \
 		digest=$$(docker buildx imagetools inspect $(IMAGE):$(VERSION) --format '{{json .Manifest}}' | jq -r .digest) && [ -n "$$digest" ] && break; \
@@ -225,4 +236,5 @@ e2e-images:
 clean:
 	$(MAKE) -C skifflet clean
 	$(MAKE) -C plaid clean
+	$(MAKE) -C coordinator clean
 	rm -rf /tmp/skiff-images

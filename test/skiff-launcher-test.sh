@@ -8,10 +8,17 @@ script_dir=$(cd "$(dirname "$0")" && pwd)
 test_dir=$(mktemp -d)
 trap 'pkill -KILL -f "$test_dir/" 2>/dev/null || true; rm -rf "$test_dir"' EXIT
 real_bash=$(command -v bash)
+export SKIFF_TEST_BOOTSTRAP_FIXTURE="$script_dir/skiff-bootstrap-fixture.sh"
+export SKIFF_TEST_BOOTSTRAP_HELPER="$script_dir/../scripts/skiff-bootstrap.sh"
+export SKIFF_TEST_BOOTSTRAP_CA="$test_dir/ca.crt"
+openssl req -x509 -newkey rsa:2048 -nodes -subj /CN=bootstrap-test -days 1 -keyout "$test_dir/ca.key" -out "$SKIFF_TEST_BOOTSTRAP_CA" >/dev/null 2>&1
+
 mkdir -p "$test_dir/bin" "$test_dir/apptainer-bin" "$test_dir/repo/scripts" "$test_dir/work"
-cp "$script_dir/../scripts/skiff.sh" "$test_dir/repo/scripts/"
+cp "$script_dir/../scripts/skiff-bootstrap.sh" "$script_dir/../scripts/skiff-launcher.sh" "$script_dir/../scripts/skiff.sh" "$test_dir/repo/scripts/"
 echo "9.9.9-test" > "$test_dir/repo/VERSION"
 skiff="$test_dir/repo/scripts/skiff.sh"
+source "$script_dir/skiff-coordinator-fixture.sh"
+test_coordinator_build "$test_dir/skiff-coordinator"
 failures=0
 fail() { echo "FAIL $*" >&2; failures=$((failures + 1)); }
 pass() { echo "PASS $*"; }
@@ -20,7 +27,8 @@ cat > "$test_dir/bin/bash" <<EOF
 #!$real_bash
 case "\${1:-}:\${2:-}" in
     */skiff.sh:check)
-        [ "\${TEST_CHECK:-ok}" = ok ] || { echo "\$(hostname): required program(s) not found in PATH: socat" >&2; exit 1; }
+        echo "\${3:-}" >> "\$HOME/.skiff/checks"
+        [ "\${SKIFF_TEST_CHECK:-ok}" = ok ] || { echo "\$(hostname): required program(s) not found in PATH: socat" >&2; exit 1; }
         exit 0 ;;
     */skiff.sh:bubble) exec "$test_dir/fake-bubble" "\$3" ;;
     */skiff.sh:network-probe)
@@ -36,11 +44,18 @@ cat > "$test_dir/fake-bubble" <<EOF
 #!$real_bash
 mkdir -p "\$HOME/.skiff/tls"
 { echo "id=\$1 role=\$SKIFF_ROLE job=\$SKIFF_JOB_ID instance=\$SKIFF_JOB_INSTANCE lease=\${SKIFF_LEASE:-}"; echo "slurm=\$(compgen -e | grep -c '^SLURM_' || true)"; } >> "\$HOME/.skiff/bubble-env"
+echo "id=\$1 preflight=\${SKIFF_PREFLIGHT:-} checked=\${SKIFF_PREFLIGHT_CHECKED_JOB:-} instance=\$SKIFF_JOB_INSTANCE" >> "\$HOME/.skiff/preflight-passed"
 echo "id=\$1 pprof=\${PLAID_PPROF_SOCKET:-} other=\${TEST_OTHER:-}" >> "\$HOME/.skiff/bubble-passed"
-touch "\$HOME/.skiff/kubeconfig" "\$HOME/.skiff/tls/server-ca.crt"
+SKIFF_TEST_BOOTSTRAP_HELPER="$SKIFF_TEST_BOOTSTRAP_HELPER"
+SKIFF_TEST_BOOTSTRAP_CA="$SKIFF_TEST_BOOTSTRAP_CA"
+source "$SKIFF_TEST_BOOTSTRAP_FIXTURE"
+test_publish_bootstrap
+source "\$SKIFF_TEST_BOOTSTRAP_HELPER"
+skiff_bootstrap_path "\$HOME/.skiff"
+trap 'if [ "\$(cat "\$HOME/.skiff/apptainer-stop" 2>/dev/null)" != fails ];then skiff_cleanup_publish "\$SKIFF_BOOTSTRAP_DIR" "\$1" "\$SKIFF_LAUNCH_NODE";fi' EXIT
 echo "stand-in bubble \$1 is up"
 [ ! -e "\$HOME/.skiff/bubble\$1-exits" ] || exit 9
-[ "\${TEST_BUBBLE:-run}" != early ] || exit 9
+[ "\${SKIFF_TEST_BUBBLE:-run}" != early ] || exit 9
 while true; do
     if [ "\$(cut -d' ' -f1 "\$SKIFF_LEASE" 2>/dev/null)" = stop ]; then echo stopped-by-lease >> "\$HOME/.skiff/bubble-events"; exit 143; fi
     sleep 0.2
@@ -65,10 +80,12 @@ EOF
 chmod +x "$test_dir/bin/"* "$test_dir/apptainer-bin/"* "$test_dir/fake-bubble"
 export PATH="$test_dir/bin:$test_dir/apptainer-bin:$PATH" SKIFF_TMP_DIR="$test_dir/scratch" SKIFF_LEASE_INTERVAL=1
 unset SKIFF_DEV
+export SKIFF_PREFLIGHT=off SKIFF_IMAGE_DIGEST_CHECK=0 # stand-in release images
 
 new_home() {
     export HOME="$test_dir/home-$1"
     mkdir -p "$HOME/.skiff/images"
+    test_coordinator_install "$test_dir/skiff-coordinator"
     case "$(uname -m)" in x86_64) : > "$HOME/.skiff/images/skiff-9.9.9-test-amd64.sif" ;; *) : > "$HOME/.skiff/images/skiff-9.9.9-test-arm64.sif" ;; esac
 }
 record_job() { sed -n 's/^job=//p' "$HOME/.skiff/launcher/cluster" 2>/dev/null; }
@@ -76,7 +93,7 @@ run_skiff() { (cd "$test_dir/work" && bash "$skiff" "$@"); }
 
 # --- start, status, stop ------------------------------------------------------------------
 new_home basic
-out=$(run_skiff start 2>&1) && rc=0 || rc=$?
+out=$(SKIFF_TEST_CHECK=missing run_skiff start 2>&1) && rc=0 || rc=$?
 job=$(record_job)
 if [ "$rc" -eq 0 ] && [[ "$job" =~ ^[0-9]+$ ]] && grep -q "^Started Skiff cluster job $job on " <<< "$out" && grep -q "Its output: $test_dir/work/skiff-cluster-$job.out" <<< "$out"; then
     pass "start returns at once with the job (a number) and its output file in the current directory"
@@ -85,7 +102,7 @@ else
 fi
 for i in $(seq 1 50); do grep -q 'Supervising the bubbles' "$test_dir/work/skiff-cluster-$job.out" 2>/dev/null && break; sleep 0.1; done
 grep -q 'Supervising the bubbles' "$test_dir/work/skiff-cluster-$job.out" && pass "the job runs in the background, its output in the file" || fail "the job did not come up: $(cat "$test_dir/work/skiff-cluster-$job.out")"
-grep -q '^checked=' "$HOME/.skiff/launcher/cluster" && grep -q 'Checking the nodes' "$test_dir/work/skiff-cluster-$job.out" && pass "start returned once the nodes had passed their checks" || fail "the record does not say the nodes were checked: $(cat "$HOME/.skiff/launcher/cluster")"
+grep -q '^prepared=' "$HOME/.skiff/launcher/cluster" && grep -q 'Environment preflight: off' "$test_dir/work/skiff-cluster-$job.out" && pass "start returned after supervisor preparation without full diagnostics" || fail "the record does not say preparation finished: $(cat "$HOME/.skiff/launcher/cluster")"
 grep -Eq "^id=1 role=controller job=$job instance=$job-[0-9a-f]{8} lease=$HOME/.skiff/launcher/$job.lease\$" "$HOME/.skiff/bubble-env" \
     && pass "the bubble is the controller of the job, with the job's volume directory name and its lease" || fail "the bubble was given: $(cat "$HOME/.skiff/bubble-env")"
 out=$(run_skiff status 2>&1) && rc=0 || rc=$?
@@ -102,13 +119,21 @@ if [ "$rc" -eq 0 ] && grep -q "^Stopped. Its output: $test_dir/work/skiff-cluste
 grep -qx stopped-by-lease "$HOME/.skiff/bubble-events" 2>/dev/null && pass "the bubble was told to stop by the lease" || fail "the bubble was not stopped by its lease"
 [ "$(cat "$HOME/.skiff/job-results/$job.exit" 2>/dev/null)" = 143 ] && grep -q '^observed: received SIGTERM' "$HOME/.skiff/job-results/$job.cause" \
     && pass "the job's exit status and cause are recorded, as a Slurm job's are" || fail "exit '$(cat "$HOME/.skiff/job-results/$job.exit" 2>&1)', cause: $(cat "$HOME/.skiff/job-results/$job.cause" 2>&1)"
-grep -qx 'instance stop bubble1' "$HOME/.skiff/apptainer-args" && ! grep -q -- '--all' "$HOME/.skiff/apptainer-args" \
-    && pass "the clean-up's sweep stops the bubble's instance by name, nothing else of the user's" || fail "the sweep: $(cat "$HOME/.skiff/apptainer-args" 2>&1)"
+[ ! -e "$HOME/.skiff/startup-owner" ] && [ ! -e "$HOME/.skiff/apptainer-args" ] \
+    && pass "confirmed host cleanup needs no redundant instance stop" || fail "the sweep: $(cat "$HOME/.skiff/apptainer-args" 2>&1)"
 grep -q 'Cluster cleanup complete.' "$test_dir/work/skiff-cluster-$job.out" && pass "the output ends with the clean-up" || fail "no clean-up in the output"
 out=$(run_skiff status 2>&1) && rc=0 || rc=$?
 [ "$rc" -eq 1 ] && grep -q 'No Skiff cluster of skiff.sh start is running' <<< "$out" && pass "status then says there is none" || fail "status after stop: rc $rc: $out"
 out=$(run_skiff stop 2>&1) && rc=0 || rc=$?
 [ "$rc" -eq 0 ] && grep -q 'No Skiff cluster of skiff.sh start is running' <<< "$out" && pass "stop with nothing running says so" || fail "stop of nothing: rc $rc: $out"
+
+# Explicit full mode checks once, propagating a job-scoped completion marker.
+new_home full
+out=$(SKIFF_PREFLIGHT=full run_skiff start 2>&1) || fail "full start"
+for i in $(seq 1 50); do [ -e "$HOME/.skiff/preflight-passed" ] && break; sleep 0.1; done
+[ "$(cat "$HOME/.skiff/checks")" = controller ] || fail "full start did not check controller once"
+grep -Eq 'preflight=full checked=([0-9]+-[0-9a-f]{8}) instance=\1$' "$HOME/.skiff/preflight-passed" || fail "full mode/job marker did not reach bubble"
+run_skiff stop >/dev/null 2>&1 || fail "full stop"
 
 # --- a supervisor that is killed --------------------------------------------------------------
 new_home killed
@@ -124,6 +149,9 @@ lease1=$(cat "$HOME/.skiff/launcher/$job.lease"); sleep 2.2; lease2=$(cat "$HOME
 [ "$lease1" = "$lease2" ] && pass "and its lease is no longer renewed" || fail "the lease of a killed supervisor changed: $lease1, $lease2"
 pkill -KILL -f "$test_dir/fake-bubble" 2>/dev/null || true
 sleep 1.1
+# A killed supervisor leaves an exclusive claim. Recovery is explicit after its
+# fake bubbles have been stopped; elapsed time alone cannot prove a remote owner dead.
+rm -rf "$HOME/.skiff/startup-owner"
 out=$(run_skiff start 2>&1) && rc=0 || rc=$?
 job2=$(record_job)
 [ "$rc" -eq 0 ] && grep -q "The supervisor of job $job (PID $pid on $(hostname)) is gone; its record is removed" <<< "$out" && [ -n "$job2" ] && [ "$job2" != "$job" ] \
@@ -132,7 +160,7 @@ run_skiff stop > /dev/null 2>&1 || fail "stop (killed)"
 
 # --- a start that fails ---------------------------------------------------------------------
 new_home badnode
-out=$(TEST_CHECK=missing run_skiff start 2>&1) && rc=0 || rc=$?
+out=$(SKIFF_PREFLIGHT=full SKIFF_TEST_CHECK=missing run_skiff start 2>&1) && rc=0 || rc=$?
 job=$(ls "$HOME/.skiff/job-results" 2>/dev/null | sed -n 's/\.exit$//p')
 if [ "$rc" -eq 1 ] && grep -q "ERROR: Skiff cluster job $job ended as it started (exit status 1)" <<< "$out" && grep -q 'required program(s) not found in PATH: socat' <<< "$out" && grep -q 'nothing was started' <<< "$out"; then
     pass "a node that cannot run Skiff: start fails, naming the job, with the end of its output"
@@ -142,8 +170,11 @@ fi
 [ ! -e "$HOME/.skiff/launcher/cluster" ] && [ -z "$(ls "$HOME/.skiff/launcher" 2>/dev/null)" ] && [ "$(cat "$HOME/.skiff/job-results/$job.exit" 2>/dev/null)" = 1 ] \
     && pass "and leaves no record or lease, only the job's exit status" || fail "after a failed start: $(ls -A "$HOME/.skiff/launcher" 2>&1), exit '$(cat "$HOME/.skiff/job-results/$job.exit" 2>&1)'"
 new_home earlybubble
-out=$(TEST_BUBBLE=early run_skiff start 2>&1) && rc=0 || rc=$?
+out=$(SKIFF_TEST_BUBBLE=early run_skiff start 2>&1) && rc=0 || rc=$?
 job=$(sed -n 's/^Started Skiff cluster job \([0-9]*\) .*/\1/p' <<< "$out")
+if [ -z "$job" ];then
+    for marker in "$HOME/.skiff/job-results/"*.exit;do job=${marker##*/};job=${job%.exit};done
+fi
 for i in $(seq 1 100); do [ -e "$HOME/.skiff/job-results/$job.exit" ] && break; sleep 0.1; done
 [ "$(cat "$HOME/.skiff/job-results/$job.exit" 2>/dev/null)" = 9 ] && grep -q 'process:  the process of the bubble on' "$HOME/.skiff/job-results/$job.cause" && [ ! -e "$HOME/.skiff/launcher/cluster" ] \
     && pass "a bubble that ends ends the job, with its status and cause, and the record goes" || fail "a bubble that ended: rc $rc, exit '$(cat "$HOME/.skiff/job-results/$job.exit" 2>&1)': $out"
@@ -152,6 +183,9 @@ for i in $(seq 1 100); do [ -e "$HOME/.skiff/job-results/$job.exit" ] && break; 
 new_home slurmvars
 SLURM_JOB_ID=77 SLURM_MEM_PER_NODE=5 SLURM_STEP_GPUS=0 run_skiff start > /dev/null 2>&1 || fail "start (Slurm variables)"
 job=$(record_job)
+if [ -z "$job" ];then
+    for marker in "$HOME/.skiff/job-results/"*.exit;do job=${marker##*/};job=${job%.exit};done
+fi
 for i in $(seq 1 50); do [ -s "$HOME/.skiff/bubble-env" ] && break; sleep 0.1; done
 [ "$job" != 77 ] && grep -qx 'slurm=0' "$HOME/.skiff/bubble-env" && pass "a start inside a Slurm allocation passes none of its variables on" || fail "Slurm variables: job $job, $(cat "$HOME/.skiff/bubble-env" 2>&1)"
 run_skiff stop > /dev/null 2>&1 || fail "stop (Slurm variables)"
@@ -163,14 +197,14 @@ cat > "$test_dir/bin/squeue" <<'EOF'
 echo 4242
 EOF
 chmod +x "$test_dir/bin/squeue"
-out=$(TEST_FG=1 run_skiff run 2>&1) && rc=0 || rc=$?
+out=$(SKIFF_TEST_FG=1 run_skiff run 2>&1) && rc=0 || rc=$?
 rm -f "$test_dir/bin/squeue"
 [ "$rc" -eq 1 ] && grep -q 'Another Skiff cluster job is already running (Job IDs: 4242)' <<< "$out" && [ ! -e "$HOME/.skiff/launcher/cluster" ] \
     && pass "a running Slurm job of the user's refuses a cluster of the launcher" || fail "with a Slurm job running: rc $rc: $out"
 # A cluster of the launcher on another host, alive by its lease, refuses one here; a lease that is old does not.
 new_home elsewhere
 mkdir -p "$HOME/.skiff/launcher"
-printf 'job=1000\nhost=another-host\npid=1\nnodes=another-host\noutput=/x\nstarted=then\n' > "$HOME/.skiff/launcher/cluster"
+printf 'job=1000\ngeneration=1000-1234abcd\nhost=another-host\npid=1\nnodes=another-host\noutput=/x\nstarted=then\n' > "$HOME/.skiff/launcher/cluster"
 date +%s > "$HOME/.skiff/launcher/1000.lease"
 out=$(run_skiff start 2>&1) && rc=0 || rc=$?
 [ "$rc" -eq 1 ] && grep -q 'already running: job 1000, on another-host' <<< "$out" && pass "a cluster alive on another host (its lease) refuses another" || fail "alive elsewhere: rc $rc: $out"
@@ -211,7 +245,21 @@ rm -f "$test_dir/bin/busctl"
 # key does.
 host_path=""
 IFS=: read -ra path_dirs <<< "$PATH"
-for d in "${path_dirs[@]}"; do [ -x "$d/apptainer" ] || host_path="${host_path:+$host_path:}$d"; done
+for d in "${path_dirs[@]}"; do
+    if [ -x "$d/apptainer" ]; then
+        # On hosts with a system Apptainer, dropping /usr/bin also drops env,
+        # ssh and the shell utilities. Keep those tools in a filtered directory.
+        filtered="$test_dir/host-bin"
+        mkdir -p "$filtered"
+        for tool in "$d/"*; do
+            [ "${tool##*/}" != apptainer ] && [ -f "$tool" ] && [ -x "$tool" ] || continue
+            [ -e "$filtered/${tool##*/}" ] || ln -s "$tool" "$filtered/${tool##*/}"
+        done
+        host_path="${host_path:+$host_path:}$filtered"
+    else
+        host_path="${host_path:+$host_path:}$d"
+    fi
+done
 cat > "$test_dir/bin/ssh" <<EOF
 #!$real_bash
 while [ "\${1:-}" = -o ]; do shift 2; done
@@ -227,6 +275,12 @@ new_hosts_home() {
     mkdir -p "$HOME/.skiff/tools/$machine/bin"
     cp "$test_dir/apptainer-bin/apptainer" "$HOME/.skiff/tools/$machine/bin/"
 }
+new_hosts_home hosts-full
+out=$(SKIFF_PREFLIGHT=full run_skiff start h1 h2 2>&1) || fail "full SSH start: $out"
+for i in $(seq 1 100); do [ -f "$HOME/.skiff/preflight-passed" ] && [ "$(wc -l < "$HOME/.skiff/preflight-passed")" -eq 2 ] && break; sleep 0.1; done
+[ "$(cat "$HOME/.skiff/checks")" = $'controller\nnode' ] || fail "SSH full mode did not check both roles"
+[ "$(grep -Ec 'preflight=full checked=([0-9]+-[0-9a-f]{8}) instance=\1$' "$HOME/.skiff/preflight-passed")" -eq 2 ] || fail "SSH full mode/job marker did not reach both bubbles"
+run_skiff stop >/dev/null 2>&1 || fail "full SSH stop"
 new_hosts_home hosts
 echo missing > "$HOME/.skiff/apptainer-stop"
 out=$(PLAID_PPROF_SOCKET=/scratch/plaidd-pprof.sock TEST_OTHER=kept-here run_skiff start h1 h2 2>&1) && rc=0 || rc=$?
@@ -247,8 +301,8 @@ grep -q 'stand-in bubble 2 is up' "$test_dir/work/skiff-cluster-$job.out" && gre
     && pass "the job's output has what the bubble over ssh wrote, and its own" || fail "the job's output: $(cat "$test_dir/work/skiff-cluster-$job.out")"
 [ "$(cat "$HOME/.skiff/job-results/$job.exit" 2>/dev/null)" = 143 ] && [ -z "$(ls "$HOME/.skiff/launcher" 2>/dev/null)" ] \
     && pass "and the job ends with 143, leaving nothing in the launcher's directory" || fail "after stop (hosts): exit '$(cat "$HOME/.skiff/job-results/$job.exit" 2>&1)', left: $(ls "$HOME/.skiff/launcher")"
-grep -qx 'instance stop bubble1' "$HOME/.skiff/apptainer-args" && grep -qx 'instance stop bubble2' "$HOME/.skiff/apptainer-args" \
-    && pass "the sweep stops each host's bubble instance by name, with the Apptainer of Skiff's tools" || fail "the sweep (hosts): $(cat "$HOME/.skiff/apptainer-args" 2>&1)"
+[ ! -e "$HOME/.skiff/startup-owner" ] && [ ! -e "$HOME/.skiff/apptainer-args" ] \
+    && pass "matching host acknowledgements avoid redundant instance stops" || fail "the sweep (hosts): $(cat "$HOME/.skiff/apptainer-args" 2>&1)"
 if grep -q 'WARNING: the last sweep\|instance stop \[stop options\|no instance found' "$test_dir/work/skiff-cluster-$job.out"; then
     fail "an instance already gone made the sweep say something: $(grep -i 'sweep\|instance' "$test_dir/work/skiff-cluster-$job.out")"
 else
@@ -269,9 +323,11 @@ host=$(hostname)
     && grep -q "^WARNING: the last sweep could not stop the bubble's instance bubble2 on $host " "$jobout" && ! grep -q 'instance stop \[stop options' "$jobout" \
     && pass "an instance the sweep cannot stop is said, on one line for each host" || fail "the sweep's failures (start: rc $rc, $out): $(grep -i 'sweep\|instance' "$jobout" 2>&1)"
 [ "$(cat "$HOME/.skiff/job-results/$job.exit" 2>/dev/null)" = 9 ] && grep -q 'stand-in bubble 1 is up' "$HOME/.skiff/launcher/$job.bubble1.out" 2>/dev/null \
-    && grep -q 'stand-in bubble 2 is up' "$HOME/.skiff/launcher/$job.bubble2.out" 2>/dev/null && [ -z "$(ls "$HOME/.skiff/launcher/"*.pid 2>/dev/null)" ] \
+    && grep -q 'stand-in bubble 2 is up' "$HOME/.skiff/launcher/$job.bubble2.out" 2>/dev/null && [ -n "$(ls "$HOME/.skiff/launcher/"*.pid 2>/dev/null)" ] \
     && grep -qF "The bubbles' own output is kept in $HOME/.skiff/launcher/$job.bubble*.out" "$jobout" \
     && pass "a job that failed keeps its bubbles' output files, and says where" || fail "after a failed job: exit '$(cat "$HOME/.skiff/job-results/$job.exit" 2>&1)', left: $(ls "$HOME/.skiff/launcher" 2>&1); $(tail -3 "$jobout" 2>&1)"
+[ -d "$HOME/.skiff/startup-owner" ] \
+    && pass "uncertain cleanup retains startup ownership" || fail "failed sweeps released startup ownership"
 new_home unreachable
 out=$(run_skiff start h1 unreachable 2>&1) && rc=0 || rc=$?
 [ "$rc" -eq 1 ] && grep -q 'cannot run a command on unreachable over ssh without a password or a question (ssh says: unreachable: Permission denied (publickey).)' <<< "$out" && [ ! -e "$HOME/.skiff/launcher/cluster" ] \
