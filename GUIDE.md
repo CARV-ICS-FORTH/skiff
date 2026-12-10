@@ -114,11 +114,47 @@ cd ~/skiff-<version>/scripts
 bash skiff.sh download
 ```
 
-**Check a node before you submit.** The job runs this check on every allocated node before anything starts, all problems at once, each with what to do about it; you can run it yourself on a compute node:
+**Qualify the environment during installation.** An administrator or operator should run the full diagnostics as the intended unprivileged user in a representative compute-node allocation. Check each supported node class and partition policy, and repeat after changes to tools, kernels, drivers or user mappings. On heterogeneous clusters, one host does not establish that every class works:
 
 ```bash
 srun -N1 bash skiff.sh check
 ```
+
+`check` always runs the complete diagnostics, including tool versions, namespace
+and ID-map policy, GPU/RDMA requirements and image-registry reachability. Normal
+startup skips these diagnostics. It still validates configuration and images,
+checks required programs, current ports and scratch ownership/locality, propagates
+the job's resources, and waits for runtime API/DNS readiness.
+
+For a new or uncertain environment, opt into a full check of every allocated node
+before any bubble starts:
+
+```bash
+SKIFF_PREFLIGHT=full sbatch --nodes=2 skiff.slurm
+```
+
+Route discovery runs in bounded parallel batches. Once configuration and images
+are prepared, controller and worker bubbles launch together. Workers prepare
+instances and networking while K3s initializes, then wait for their job instance's
+published credentials. API and DNS checks still determine entrypoint readiness.
+Credential polls sample elapsed time before validation; a poll at or after the
+bootstrap deadline fails even if the credentials are already visible. The
+supervisor starts its budget before launching the controller; each entrypoint
+starts its own budget when it begins waiting for credentials.
+
+Bootstrap credentials live under `~/.skiff/bootstrap/<job-instance>/`; the
+supervisor publishes `~/.skiff/kubeconfig` for external clients after validating
+them. A shared `~/.skiff/startup-owner` claim prevents overlapping supervisors.
+Normal shutdown removes it. After an ungraceful supervisor crash, a subsequent
+start refuses the stale claim: stop/verify the old allocation and all its bubbles
+first, then remove that specific claim directory before starting a fresh cluster.
+Do not remove a claim belonging to a live cluster. Direct worker `bubble` launches
+must receive their controller's `SKIFF_JOB_INSTANCE`.
+
+`SKIFF_PREFLIGHT=off` is the default; any other value except `full` is rejected.
+Full checks run once per node for the current job. Bubbles still check current
+ports and scratch when they launch. Qualification is user-sensitive: a root or
+login-node pass does not prove a compute job's namespace or device access.
 
 Submit the job from the same folder (`--nodes` is the size of the cluster):
 
@@ -147,7 +183,7 @@ bash skiff.sh check
 bash skiff.sh start
 ```
 
-`start` checks the machine (as the job checks every node, all problems at once), starts the cluster in the background and returns once the checks have passed, with the job's ID and its output file, `skiff-cluster-<job ID>.out` in the current folder; a machine that cannot run Skiff is said at once. Connect as above when the output says so. Then:
+`start` starts the cluster in the background and returns after supervisor preparation, with the job's ID and its output file, `skiff-cluster-<job ID>.out` in the current folder. This does not mean the cluster is ready; follow the output for bubble startup or failures. Use `SKIFF_PREFLIGHT=full bash skiff.sh start [HOST...]` to run full environment diagnostics first on every host. The same setting works with `run` and direct `bubble` launches. A direct bubble with full mode performs its own diagnostics; a supervisor-launched bubble reuses only its current job's full pass. Connect as above when the output says so. Then:
 
 - `bash skiff.sh status`: the running cluster, its job, since when, where its supervisor runs and its output.
 - `bash skiff.sh stop`: ends it as `scancel --batch --signal=TERM` ends a Slurm job: the pods are stopped first, by their own termination sequence, then the cluster; it returns when the cluster is gone. Claims and their data are not deleted.
@@ -223,6 +259,9 @@ sbatch --nodes=2 --export=ALL,SKIFF_POD_CIDR=10.200.0.0/16,SKIFF_SERVICE_CIDR=10
 | `SKIFF_RDMA_DEVICE` | `auto` | The InfiniBand port where a node has several (`mlx5_0` or `mlx5_0:1`); `auto` takes the port of the cluster's network when that is IPoIB, else the first active InfiniBand port |
 | `SKIFF_DIRECT_ACK_TIMEOUT` | `1s` | For containers of pods that mark ports for the direct path with the annotations `plaid.skiff.io/direct-connect-ports` and `plaid.skiff.io/direct-listen-ports` (Plaid's README): how long a client waits for the server to acknowledge a direct connection before the connect goes over the pod network instead |
 | `SKIFF_DIRECT_PORT_BASE` | `20000` | The first of the 4096 ports of each node's network that the servers of the direct path listen at (below the ephemeral ports, 32768 and up); a pod's is the base + 16 * its address in the node's /24 + its port's slot: the port mod 16, or, for a port that shares its remainder with a lower one of the pod's `direct-listen-ports`, a remainder that none of them has (see `plaid/README.md`). Needs a pod network of at most a /24 per node |
+| `SKIFF_STARTUP_CONCURRENCY` | `8` | Maximum concurrent route probes, from 1 to 64; does not limit long-lived bubbles |
+| `SKIFF_BOOTSTRAP_TIMEOUT` | `300` | Credential bootstrap budget in seconds, from 1 to 9999; shared by supervisor and bubbles |
+| `SKIFF_PREFLIGHT` | `off` | Startup environment diagnostics: `full` checks every node before launch; explicit `skiff.sh check` always runs full diagnostics |
 | `SKIFF_TMP_DIR` | `/tmp/.skiff.<uid>` | The node's scratch directory (see [Directories](#directories)) |
 
 Each bubble's log starts with the effective configuration. On nodes with several networks (a management network and a fabric, say) the address of the controller decides which one the cluster uses, and a fabric with a larger MTU carries pod traffic several times faster than the default 1500. The job's output says what was chosen (`Network: enp130s0 10.0.1.11 (56000 Mb/s, SKIFF_NETWORK=auto)`, `MTU: ... (from the interfaces)`); to see it before submitting, run the probe on the controller's node, and on the others with the controller's address:
@@ -245,7 +284,7 @@ On nodes with an active InfiniBand port (Mellanox/NVIDIA ConnectX-4 or later, na
 Skiff uses two locations, and nothing else on the host:
 
 - **`~/.skiff`** on the shared home is fixed, not a setting: the credentials (`kubeconfig`), images, caches and volume data every node must find at the same place, the record of why each job ended (`job-results/`) and, without Slurm, the running cluster's record and its supervisor's heartbeat (`launcher/`). The bubbles run as root, so inside the cluster it is **`/root/.skiff`**; use that spelling in a `hostPath` or PersistentVolume (`~/.skiff/data` on the host is `/root/.skiff/data` for a pod).
-- **`SKIFF_TMP_DIR`** (default `/tmp/.skiff.<uid>`, your own: the node's `/tmp` outlives jobs, and a directory made by one user would refuse the next) is the node's scratch directory: pod runtime state, and where Apptainer unpacks and converts images. It must be node-local (it holds sockets and unpacked images, so a shared filesystem is refused), writable, closed to others (mode 700: Skiff closes its default, and refuses one you named that is open, so name one below a shared directory, `/scratch/$USER/skiff`), and have room for the images you run: set it when `/tmp` is small or a RAM disk. It is checked on every node before anything starts, it is disposable, and the bubbles see it at the same path.
+- **`SKIFF_TMP_DIR`** (default `/tmp/.skiff.<uid>`, your own: the node's `/tmp` outlives jobs, and a directory made by one user would refuse the next) is the node's scratch directory: pod runtime state, and where Apptainer unpacks and converts images. It must be node-local (it holds sockets and unpacked images, so a shared filesystem is refused), writable, closed to others (mode 700: Skiff closes its default, and refuses one you named that is open, so name one below a shared directory, `/scratch/$USER/skiff`), and have room for the images you run: set it when `/tmp` is small or a RAM disk. Every bubble checks it before use, even when full preflight is off; symbolic links are refused; it is disposable, and the bubbles see it at the same path.
 
 To keep the data on other storage (a project filesystem instead of a small home), make `~/.skiff` a symlink to a directory that every node sees at the same path: the whole suite was run that way. A symlink inside `~/.skiff` would dangle in the bubble, which sees only what is bound into it.
 
@@ -342,6 +381,11 @@ The cache knows an image by the reference exactly as the pod spec writes it (`ng
 
 End the job with `scancel --batch --signal=TERM <job ID>` (Slurm itself does the same a minute before the time limit; without Slurm, `skiff.sh stop`): every pod is stopped by its own termination sequence (its `preStop` hook, `SIGTERM`, its grace period, at most 20 s) and then the cluster goes. A plain `scancel` signals every process of the job at once and Slurm kills what is left after 30 s: the pods get `SIGTERM` at the same time as the daemons (a test pod's handler did finish its work), but their `preStop` hooks are not run first and nothing is ordered. Either way, the claims and the data of the job are not deleted.
 
+`stop` reports unconfirmed cleanup as an error when the matching generation's
+cleanup receipt is missing or uncertain. Keep the job output and retained
+`startup-owner`; verify every bubble stopped before recovering the claim.
+Do not replace scripts/tools/images or retarget shared state while a cluster runs.
+
 ## When a job ends unexpectedly
 
 A bubble or an essential daemon that ends takes the whole job with it (the cluster is for one allocation). The job's output says what ended first and how, and the same account is kept in `~/.skiff/job-results/<job ID>.cause` (next to `<job ID>.exit`): the process, its exit status or the signal that killed it, the host and the time, and the last line the bubble itself logged. If you ask for help, send that file, the job's output file and the bubble logs (`~/.apptainer/instances/logs/<node>/<user>/bubble*.out`).
@@ -397,12 +441,13 @@ Skifflet registers its Node, then waits for the TAP gateway before launching Pod
 
 ## Building
 
-Build both modules or an individual component:
+Build the three modules or an individual component:
 
 ```bash
 make build
 make build-skifflet
 make build-plaid
+make build-coordinator
 ```
 
 Build the Skiff image with Docker (everything is built in containers, so any platform can be built on any host: `make image PLATFORM=linux/amd64`):
@@ -410,6 +455,10 @@ Build the Skiff image with Docker (everything is built in containers, so any pla
 ```bash
 make image
 ```
+
+The coordinator is packaged in the image and extracted host tools for Linux amd64
+and arm64. `skiff-coordinator version` reports its build and protocol identity.
+The Go coordinator supervises startup and shutdown. Bash handles node operations.
 
 **Versions.** The one Skiff image is Debian bookworm (`images/skiff/Dockerfile`, with the base images and the Go release pinned by digest). It carries K3s v1.36.5+k3s1 (Kubernetes 1.36, checksummed) and Apptainer 1.5.4 built from source, with slirp4netns, socat and kubectl: the tools a host needs, in one relocatable tree that `skiff.sh download` (with `skiff.sh tools`) takes out of the image (everything in it needs glibc 2.34 at most, the C library of RHEL 9; the build checks it). Skifflet is built against Virtual Kubelet v1.14.1 and `client-go` v0.37 (one minor version above the API server's; plaid stays on v0.36, the API server's own, see the `go.mod` files) built with Go 1.26.8. Change the K3s version only together with a run of the whole suite: Skifflet implements the kubelet's side of that API.
 

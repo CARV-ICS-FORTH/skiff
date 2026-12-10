@@ -1,0 +1,16 @@
+{
+  "version": 1,
+  "generation": "7001-1234abcd",
+  "nodes": ["controller", "worker-a", "worker-b"],
+  "launcher": "slurm",
+  "script_path": "/srv/skiff/scripts/skiff.sh",
+  "state_dir": "/srv/skiff-user/.skiff",
+  "scratch_dir": "/tmp/skiff-test-user",
+  "startup_concurrency": 2,
+  "probe_routes": true,
+  "full_preflight": false,
+  "operation_timeout_seconds": 30,
+  "bootstrap_timeout_seconds": 300,
+  "cleanup_timeout_seconds": 180,
+  "poll_interval_milliseconds": 1000
+}
