@@ -72,6 +72,11 @@ func (d *driver) finish(a Action, o Outcome, code int) []Action {
 func (d *driver) ok(k Kind, node string) { d.t.Helper(); d.finish(d.pending(k, node), Success, 0) }
 func (d *driver) toLaunch() {
 	d.t.Helper()
+	d.toImagePreparation()
+	d.ok(PrepareImages, "")
+}
+func (d *driver) toImagePreparation() {
+	d.t.Helper()
 	d.ok(ValidateRequest, "")
 	d.ok(DiscoverController, "controller")
 	for d.state.phase == Discovering {
@@ -93,7 +98,51 @@ func (d *driver) toLaunch() {
 		}
 	}
 	d.ok(AcquireOwnership, "")
-	d.ok(PrepareImages, "")
+}
+
+func TestImagePreparationDeadline(t *testing.T) {
+	c := config()
+	c.ImagePrepareTimeout = 2 * time.Minute
+	for _, scenario := range []struct {
+		name  string
+		event EventType
+		at    time.Duration
+	}{
+		{"slow conversion succeeds", Completed, 45 * time.Second},
+		{"conversion expires", Tick, c.ImagePrepareTimeout},
+		{"conversion is cancelled", Terminate, 45 * time.Second},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			d := newDriver(t, c)
+			if a := d.pending(ValidateRequest, ""); a.Deadline != c.OperationTimeout {
+				t.Fatalf("short operation deadline: %s", a.Deadline)
+			}
+			d.toImagePreparation()
+			a := d.pending(PrepareImages, "")
+			if a.Deadline != c.ImagePrepareTimeout {
+				t.Fatalf("image deadline: %s", a.Deadline)
+			}
+			d.now = scenario.at
+			if scenario.event == Completed {
+				d.event(Event{Type: Tick})
+				if reason, stopped := d.state.Reason(); stopped {
+					t.Fatalf("slow conversion expired with the short operations: %v", reason)
+				}
+				d.finish(a, Success, 0)
+				d.pending(Launch, "controller")
+				return
+			}
+			actions := d.event(Event{Type: scenario.event})
+			for _, action := range actions {
+				if action.Kind == CancelOperation && action.Target == a.ID {
+					d.finish(a, Failure, 143)
+					d.pending(RemoveGeneration, "")
+					return
+				}
+			}
+			t.Fatal("stop did not cancel image preparation")
+		})
+	}
 }
 func (d *driver) settle() {
 	d.t.Helper()
@@ -388,6 +437,44 @@ func TestUnknownInspectionAndFailedSweepRetainClaim(t *testing.T) {
 	for _, a := range d.actions {
 		if a.Kind == ReleaseOwnership {
 			t.Fatal("released after failed sweep")
+		}
+	}
+}
+
+func TestFailedSweepAllowsOtherNodesToFinishCleanup(t *testing.T) {
+	d := newDriver(t, config())
+	d.toLaunch()
+	for _, node := range config().Nodes {
+		d.ok(Launch, node)
+	}
+	d.ok(PollCredentials, "")
+	d.ok(PublishAlias, "")
+	d.event(Event{Type: Terminate})
+	for _, node := range config().Nodes {
+		d.ok(StopNode, node)
+	}
+
+	d.finish(d.pending(Wait, "controller"), Success, 143)
+	d.finish(d.pending(InspectCleanup, "controller"), Unknown, 1)
+	d.finish(d.pending(Sweep, "controller"), Unknown, 1)
+	if d.state.phase != Stopping {
+		t.Fatalf("phase after failed sweep with workers still draining: %s, want %s", d.state.phase, Stopping)
+	}
+
+	d.now = config().CleanupTimeout - time.Second
+	for _, node := range []string{"a", "b"} {
+		d.finish(d.pending(Wait, node), Success, 143)
+		if d.state.phase != Stopping {
+			t.Fatalf("phase before inspecting worker %s: %s, want %s", node, d.state.phase, Stopping)
+		}
+		d.ok(InspectCleanup, node)
+	}
+	if d.state.phase != CleanupUncertain || !d.state.owned {
+		t.Fatalf("phase after both workers finished: %s, owns generation: %t", d.state.phase, d.state.owned)
+	}
+	for _, a := range d.actions {
+		if a.Kind == RemoveGeneration || a.Kind == ReleaseOwnership {
+			t.Fatalf("issued %s despite unresolved controller cleanup", a.Kind)
 		}
 	}
 }

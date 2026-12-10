@@ -266,6 +266,10 @@ while [ "\${1:-}" = -o ]; do shift 2; done
 host=\$1; shift
 echo "\$host" >> "\$HOME/.skiff/ssh-hosts"
 [ "\$host" != unreachable ] || { echo "\$host: Permission denied (publickey)." >&2; exit 255; }
+if [ "\${SKIFF_TEST_SSH_AGENT_REQUIRED:-}" = 1 ]; then
+    [ "\${SSH_AUTH_SOCK:-}" = "\$HOME/agent.sock" ] || exit 255
+    case "\$*" in *SSH_AUTH_SOCK*) exit 99 ;; esac
+fi
 exec env -i HOME="\$HOME" PATH="$host_path" bash -c "\$*"
 EOF
 chmod +x "$test_dir/bin/ssh"
@@ -276,9 +280,9 @@ new_hosts_home() {
     cp "$test_dir/apptainer-bin/apptainer" "$HOME/.skiff/tools/$machine/bin/"
 }
 new_hosts_home hosts-full
-out=$(SKIFF_PREFLIGHT=full run_skiff start h1 h2 2>&1) || fail "full SSH start: $out"
+out=$(SKIFF_PREFLIGHT=full SKIFF_TEST_SSH_AGENT_REQUIRED=1 SSH_AUTH_SOCK="$HOME/agent.sock" run_skiff start h1 h2 2>&1) || fail "full SSH start with agent: $out"
 for i in $(seq 1 100); do [ -f "$HOME/.skiff/preflight-passed" ] && [ "$(wc -l < "$HOME/.skiff/preflight-passed")" -eq 2 ] && break; sleep 0.1; done
-[ "$(cat "$HOME/.skiff/checks")" = $'controller\nnode' ] || fail "SSH full mode did not check both roles"
+[ "$(LC_ALL=C sort "$HOME/.skiff/checks")" = $'controller\nnode' ] || fail "SSH full mode did not check both roles"
 [ "$(grep -Ec 'preflight=full checked=([0-9]+-[0-9a-f]{8}) instance=\1$' "$HOME/.skiff/preflight-passed")" -eq 2 ] || fail "SSH full mode/job marker did not reach both bubbles"
 run_skiff stop >/dev/null 2>&1 || fail "full SSH stop"
 new_hosts_home hosts

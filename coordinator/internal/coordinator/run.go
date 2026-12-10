@@ -50,6 +50,7 @@ type runtime struct {
 	bootstrapEnd   time.Duration
 	record         bool
 	stopping       bool
+	stopRequested  bool
 	stopAt         time.Time
 	timed          *os.File
 	keepOutput     bool
@@ -84,6 +85,13 @@ func Run(c protocol.Config, executable string, out, diagnostics io.Writer) int {
 		fmt.Fprintln(diagnostics, e)
 		return 1
 	}
+	guard, e := s.ProtectRun()
+	if e != nil {
+		s.Close()
+		fmt.Fprintln(diagnostics, e)
+		return 1
+	}
+	defer guard.Close()
 	defer s.Close()
 	r := &runtime{cfg: c, store: s, registry: runner.NewRegistry(), out: &outputWriter{w: out}, err: &outputWriter{w: diagnostics}, start: time.Now(), results: make(chan completion, 256), quit: make(chan struct{}), operations: map[uint64]operation{}, routes: map[string]*protocol.Probe{}}
 	fs, e := s.MetadataRoot()
@@ -132,10 +140,15 @@ func Run(c protocol.Config, executable string, out, diagnostics io.Writer) int {
 			r.gate.Stop()
 			r.registry.CancelStartup()
 			if state.Phase() == lifecycle.CleanupUncertain {
-				fmt.Fprintln(r.err, "WARNING: cleanup could not confirm every bubble stopped; retaining", filepath.Join(c.StateDir, "startup-owner"), "for explicit recovery")
+				fmt.Fprintln(r.err, "WARNING: cleanup is unconfirmed; retaining", filepath.Join(c.StateDir, "startup-owner"), "for recovery")
 				// Final transport escalation is not remote cleanup proof. Reap direct
 				// children before exit where possible; never release uncertain ownership.
 				r.reapAll()
+				if state.OwnsGeneration() && !state.OwnershipUncertain() {
+					if err := s.RecordCleanupRecovery(state.PendingCleanup()); err != nil {
+						fmt.Fprintln(r.err, "Could not save cleanup recovery record:", err)
+					}
+				}
 			}
 			reason, ok := state.Reason()
 			code := 1
@@ -144,6 +157,9 @@ func Run(c protocol.Config, executable string, out, diagnostics io.Writer) int {
 			}
 			r.keepOutput = state.Phase() == lifecycle.CleanupUncertain || (code != 143 && code != 130)
 			if state.Phase() == lifecycle.Stopped {
+				if r.stopRequested && len(r.live) == 0 {
+					r.writeStatus("drain", "confirmed "+c.Generation)
+				}
 				fmt.Fprintln(r.out, "Cluster cleanup complete.")
 			}
 			cleanup := "confirmed"
@@ -209,6 +225,7 @@ func Run(c protocol.Config, executable string, out, diagnostics io.Writer) int {
 		if !r.reasonWritten {
 			if reason, ok := state.Reason(); ok {
 				r.reasonWritten = true
+				r.stopRequested = event.Type == lifecycle.Terminate || event.Type == lifecycle.Interrupt
 				r.cause(reason.Detail, reason.Code)
 			}
 		}
@@ -339,6 +356,9 @@ func (r *runtime) execute(ctx context.Context, a lifecycle.Action, b launcher.Bu
 			}
 		}
 	case lifecycle.RemoveGeneration:
+		if r.stopRequested && len(r.live) != 0 {
+			r.recordPodDrain()
+		}
 		e := r.store.RemoveLegacy()
 		if e == nil {
 			e = r.store.RemoveGeneration()
@@ -497,15 +517,21 @@ func (r *runtime) accept(x completion, at time.Duration) {
 			r.timing("node_preflight_skipped", "mode=off")
 		}
 	case lifecycle.AcquireOwnership:
-		for _, suffix := range []string{"cause", "exit", "cleanup"} {
+		for _, suffix := range []string{"cause", "exit", "cleanup", "drain"} {
 			r.fs.Remove("job-results/" + r.job() + "." + suffix)
 		}
 		if r.record {
-			f, e := r.fs.OpenFile("launcher/cluster", os.O_APPEND|os.O_WRONLY|syscall.O_NOFOLLOW, 0600)
-			if e == nil {
-				fmt.Fprintln(f, "prepared="+time.Now().Format("2006-01-02T15:04:05-0700"))
-				f.Close()
-			}
+			_ = r.withLauncherLock(func() error {
+				if !r.ownsLauncherRecord() {
+					return nil
+				}
+				f, err := r.fs.OpenFile("launcher/cluster", os.O_APPEND|os.O_WRONLY|syscall.O_NOFOLLOW, 0600)
+				if err != nil {
+					return err
+				}
+				_, err = fmt.Fprintln(f, "prepared="+time.Now().Format("2006-01-02T15:04:05-0700"))
+				return errors.Join(err, f.Close())
+			})
 		}
 	case lifecycle.PrepareImages:
 		r.bootstrapEnd = at + time.Duration(r.cfg.BootstrapTimeoutSeconds)*time.Second

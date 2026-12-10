@@ -19,24 +19,36 @@ const Version = 1
 const MaxMessageBytes = 1 << 20
 
 type Config struct {
-	Version                  int      `json:"version"`
-	Generation               string   `json:"generation"`
-	Nodes                    []string `json:"nodes"`
-	Launcher                 string   `json:"launcher"`
-	ScriptPath               string   `json:"script_path"`
-	StateDir                 string   `json:"state_dir"`
-	ScratchDir               string   `json:"scratch_dir"`
-	Concurrency              int      `json:"startup_concurrency"`
-	ProbeRoutes              bool     `json:"probe_routes"`
-	FullPreflight            bool     `json:"full_preflight"`
-	OperationTimeoutSeconds  int      `json:"operation_timeout_seconds"`
-	BootstrapTimeoutSeconds  int      `json:"bootstrap_timeout_seconds"`
-	CleanupTimeoutSeconds    int      `json:"cleanup_timeout_seconds"`
-	PollIntervalMilliseconds int      `json:"poll_interval_milliseconds"`
+	Version                    int      `json:"version"`
+	Generation                 string   `json:"generation"`
+	Nodes                      []string `json:"nodes"`
+	Launcher                   string   `json:"launcher"`
+	ScriptPath                 string   `json:"script_path"`
+	StateDir                   string   `json:"state_dir"`
+	ScratchDir                 string   `json:"scratch_dir"`
+	Concurrency                int      `json:"startup_concurrency"`
+	ProbeRoutes                bool     `json:"probe_routes"`
+	FullPreflight              bool     `json:"full_preflight"`
+	OperationTimeoutSeconds    int      `json:"operation_timeout_seconds"`
+	ImagePrepareTimeoutSeconds int      `json:"image_prepare_timeout_seconds,omitempty"`
+	BootstrapTimeoutSeconds    int      `json:"bootstrap_timeout_seconds"`
+	CleanupTimeoutSeconds      int      `json:"cleanup_timeout_seconds"`
+	PollIntervalMilliseconds   int      `json:"poll_interval_milliseconds"`
 }
 
 func (c Config) Lifecycle() lifecycle.Config {
-	return lifecycle.Config{Generation: c.Generation, Nodes: append([]string(nil), c.Nodes...), Concurrency: c.Concurrency, ProbeRoutes: c.ProbeRoutes, FullPreflight: c.FullPreflight, OperationTimeout: time.Duration(c.OperationTimeoutSeconds) * time.Second, BootstrapTimeout: time.Duration(c.BootstrapTimeoutSeconds) * time.Second, CleanupTimeout: time.Duration(c.CleanupTimeoutSeconds) * time.Second, PollInterval: time.Duration(c.PollIntervalMilliseconds) * time.Millisecond}
+	return lifecycle.Config{
+		Generation:          c.Generation,
+		Nodes:               append([]string(nil), c.Nodes...),
+		Concurrency:         c.Concurrency,
+		ProbeRoutes:         c.ProbeRoutes,
+		FullPreflight:       c.FullPreflight,
+		OperationTimeout:    time.Duration(c.OperationTimeoutSeconds) * time.Second,
+		ImagePrepareTimeout: time.Duration(c.ImagePrepareTimeoutSeconds) * time.Second,
+		BootstrapTimeout:    time.Duration(c.BootstrapTimeoutSeconds) * time.Second,
+		CleanupTimeout:      time.Duration(c.CleanupTimeoutSeconds) * time.Second,
+		PollInterval:        time.Duration(c.PollIntervalMilliseconds) * time.Millisecond,
+	}
 }
 func (c Config) Validate() error {
 	if c.Version != Version {
@@ -61,6 +73,9 @@ func (c Config) Validate() error {
 		}
 	}
 	// Check integers BEFORE duration conversion, so hostile wire values cannot wrap.
+	if c.ImagePrepareTimeoutSeconds < 0 || c.ImagePrepareTimeoutSeconds > 86400 {
+		return fmt.Errorf("image preparation timeout seconds must be 0–86400")
+	}
 	for _, seconds := range []int{c.OperationTimeoutSeconds, c.BootstrapTimeoutSeconds, c.CleanupTimeoutSeconds} {
 		if seconds < 1 || seconds > 86400 {
 			return fmt.Errorf("timeout seconds must be 1–86400")

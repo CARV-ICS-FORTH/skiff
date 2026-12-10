@@ -159,6 +159,11 @@ func (b Builder) Build(a lifecycle.Action, actionFile string) (runner.Spec, erro
 			continue
 		}
 		allowed := k == "HOME" || k == "PATH" || k == "USER" || k == "LOGNAME" || k == "LANG" || k == "TZ" || strings.HasPrefix(k, "LC_") || strings.HasPrefix(k, "SKIFF_") || k == "CONTROLLER_IP" || k == "PLAID_PPROF_SOCKET"
+		if b.Config.Launcher == "ssh" && k == "SSH_AUTH_SOCK" {
+			// The local SSH client needs the agent. _skiff_ssh sends only
+			// Skiff settings to the remote command.
+			allowed = true
+		}
 		if b.Config.Launcher == "slurm" {
 			allowed = allowed || strings.HasPrefix(k, "SLURM_") || strings.HasPrefix(k, "SRUN_") || strings.HasPrefix(k, "SBATCH_")
 		}

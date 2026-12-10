@@ -54,7 +54,7 @@ case "$*" in
         # The instance is one of many on the node (the user's others: 400 rows after it, more
         # than a pipe holds, so a reader that stops at the first match makes this die of
         # SIGPIPE); its PID is a real process the test controls.
-        [ -e "$FAKE_DIR/instance-gone" ] && exit 0
+        if [ -e "$FAKE_DIR/instance-gone" ]; then printf 'INSTANCE NAME PID IP IMAGE\n'; exit 0; fi
         if [ -e "$FAKE_DIR/list-flap" ]; then rm -f "$FAKE_DIR/list-flap"; exit 0; fi
         if [ -e "$FAKE_DIR/list-fails" ]; then echo "FATAL: cannot read the instance directory" >&2; exit 1; fi
         printf 'INSTANCE NAME PID IP IMAGE\nbubble1 %s /x/skiff.sif\n' "$(cat "$FAKE_DIR/inst-pid")"
@@ -67,6 +67,8 @@ case "$*" in
         exit 0 ;;
     "instance stop"*)
         echo stop >> "$FAKE_DIR/instance-stop"
+        kill "$(cat "$FAKE_DIR/inst-pid")" 2>/dev/null || true
+        touch "$FAKE_DIR/instance-gone"
         if [ "${FAKE_DUPLICATE_TERM:-0}" = 1 ]; then
             kill -TERM "$(cat "$FAKE_DIR/bubble-owner")"
             kill -TERM "$(cat "$FAKE_DIR/bubble-owner")"

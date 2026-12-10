@@ -6,11 +6,13 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"runtime"
 	"strconv"
 
 	"coordinator/internal/lifecycle"
 	"coordinator/internal/protocol"
+	"coordinator/internal/store"
 )
 
 var buildVersion = "unknown"
@@ -20,6 +22,18 @@ var buildTime = "unknown"
 func run(args []string, out, diagnostics io.Writer) int {
 	if len(args) > 0 && args[0] == "run" {
 		return start(args[1:], out, diagnostics)
+	}
+	if len(args) == 2 && args[0] == "recover-cleanup" {
+		s, err := store.Open(filepath.Join(os.Getenv("HOME"), ".skiff"), args[1])
+		if err == nil {
+			defer s.Close()
+			err = s.RecoverCleanup()
+		}
+		if err != nil {
+			fmt.Fprintln(diagnostics, "Cleanup recovery:", err)
+			return 1
+		}
+		return 0
 	}
 	if len(args) == 1 && args[0] == "version" {
 		if e := json.NewEncoder(out).Encode(struct {
@@ -57,7 +71,7 @@ func run(args []string, out, diagnostics io.Writer) int {
 		return 0
 	}
 	if len(args) < 1 || args[0] != "adapter-result" {
-		fmt.Fprintln(diagnostics, "supported commands: run, version, compatible, adapter-validate, adapter-result")
+		fmt.Fprintln(diagnostics, "supported commands: run, recover-cleanup, version, compatible, adapter-validate, adapter-result")
 		return 2
 	}
 	if len(args) != 4 && len(args) != 5 && len(args) != 6 {

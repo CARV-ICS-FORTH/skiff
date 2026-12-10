@@ -41,7 +41,8 @@ PLAIDD_PID=""
 COREDNS_PID=""
 DRAIN_WAIT=25
 shutdown_daemons() {
-    local status=$? pid
+    local status=$? pid attempt drain_confirmed=1
+    local -a pending=() running=()
     trap - EXIT
     trap '' INT TERM
     echo "Terminating cluster daemons..."
@@ -49,26 +50,50 @@ shutdown_daemons() {
     # Preserve pod drain ordering when Skifflet has started; empty PIDs are normal
     # during bootstrap and must never become kill/wait's all-processes argument.
     if [ -n "$SKIFFLET_PID" ]; then
-        kill -TERM "$SKIFFLET_PID" 2>/dev/null || true
-        for _ in $(seq 1 $((DRAIN_WAIT * 2))); do
-            kill -0 "$SKIFFLET_PID" 2>/dev/null || break
-            sleep 0.5
-        done
+        drain_confirmed=0
+        if kill -TERM "$SKIFFLET_PID" 2>/dev/null; then
+            for _ in $(seq 1 $((DRAIN_WAIT * 2))); do
+                kill -0 "$SKIFFLET_PID" 2>/dev/null || break
+                sleep 0.5
+            done
+            if ! kill -0 "$SKIFFLET_PID" 2>/dev/null; then
+                if wait "$SKIFFLET_PID" 2>/dev/null; then drain_confirmed=1; fi
+                SKIFFLET_PID=""
+            fi
+        fi
     fi
+    [ -z "$SKIFFLET_PID" ] || pending+=("$SKIFFLET_PID")
     for pid in "$PLAIDD_PID" "$K3S_PID" "$CSR_SIGN_PID" "$COREDNS_PID"; do
-        [ -z "$pid" ] || kill -TERM "$pid" 2>/dev/null || true
-    done
-    sleep 2
-    for pid in "$SKIFFLET_PID" "$PLAIDD_PID" "$K3S_PID" "$CSR_SIGN_PID" "$COREDNS_PID"; do
         if [ -n "$pid" ]; then
-            kill -KILL "$pid" 2>/dev/null || true
-            wait "$pid" 2>/dev/null || true
+            kill -TERM "$pid" 2>/dev/null || true
+            pending+=("$pid")
         fi
     done
+    # Share the two-second grace period across the remaining daemons. Finish
+    # early once they have all exited and been reaped.
+    for ((attempt = 0; ${#pending[@]} > 0; attempt++)); do
+        running=()
+        for pid in "${pending[@]}"; do
+            if kill -0 "$pid" 2>/dev/null; then
+                running+=("$pid")
+            else
+                wait "$pid" 2>/dev/null || true
+            fi
+        done
+        pending=("${running[@]}")
+        if ((${#pending[@]} == 0 || attempt == 20)); then break; fi
+        sleep 0.1
+    done
+    for pid in "${pending[@]}"; do
+        kill -KILL "$pid" 2>/dev/null || true
+        wait "$pid" 2>/dev/null || true
+    done
     skiff_timing_event cleanup_finished
-    # Instance init can remain alive after its entrypoint exits. Tell the host
-    # that daemon drain is finished before it stops the instance from outside.
-    skiff_cleanup_publish "$SKIFF_BOOTSTRAP_DIR/entrypoint" "${SKIFF_BUBBLE_ID:-1}" "${SKIFF_LAUNCH_NODE:-$(hostname)}"
+    # Instance init can outlive the entrypoint. Acknowledge drain after daemon
+    # cleanup only if Skifflet exited successfully before forced termination.
+    if [ "$drain_confirmed" -eq 1 ]; then
+        skiff_cleanup_publish "$SKIFF_BOOTSTRAP_DIR/entrypoint" "${SKIFF_BUBBLE_ID:-1}" "${SKIFF_LAUNCH_NODE:-$(hostname)}"
+    fi
     kill -TERM 1 2>/dev/null || true
     kill -KILL 1 2>/dev/null || true
     exit "$status"

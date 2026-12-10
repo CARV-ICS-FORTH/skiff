@@ -17,8 +17,11 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
+
+	"coordinator/internal/lifecycle"
 )
 
 const generation = "7001-1234abcd"
@@ -277,6 +280,50 @@ func TestAcknowledgementsReadActualBashOutput(t *testing.T) {
 		shell(t, `SKIFF_JOB_INSTANCE=$2; if skiff_cleanup_confirmed "$1" 2 node-b; then exit 9; fi`, dir, generation)
 	}
 }
+
+func TestRecoveryResumesAfterVerifiedReceiptsAreRemoved(t *testing.T) {
+	path, owner := setup(t)
+	guard, err := owner.ProtectRun()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer guard.Close()
+	if err := owner.RecordCleanupRecovery([]lifecycle.CleanupTarget{{Bubble: 1, Node: "controller"}}); err != nil {
+		t.Fatal(err)
+	}
+	shell(t, `SKIFF_JOB_INSTANCE=$2; skiff_cleanup_publish "$1" 1 controller`, filepath.Join(path, "bootstrap", generation), generation)
+	recovery := openStore(t, path, generation)
+	if err := recovery.RecoverCleanup(); !errors.Is(err, syscall.EWOULDBLOCK) {
+		t.Fatal("recovery should wait for the supervisor to exit", err)
+	}
+	if err := guard.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Prevent publishing the cleanup result after the receipts are removed.
+	results := filepath.Join(path, "job-results")
+	write(t, results, []byte("blocked"))
+	if err := recovery.RecoverCleanup(); err == nil {
+		t.Fatal("recovery should fail while the result directory is blocked")
+	}
+	if _, err := os.Lstat(filepath.Join(path, "bootstrap", generation)); !os.IsNotExist(err) {
+		t.Fatal("recovery did not remove the verified receipts before failing", err)
+	}
+	claim := filepath.Join(path, "startup-owner")
+	if _, err := os.Stat(filepath.Join(claim, "instance")); err != nil {
+		t.Fatal("interrupted recovery lost the claim", err)
+	}
+	if err := os.Remove(results); err != nil {
+		t.Fatal(err)
+	}
+	if err := openStore(t, path, generation).RecoverCleanup(); err != nil {
+		t.Fatal("retry should use the previously verified receipts", err)
+	}
+	if _, err := os.Lstat(claim); !os.IsNotExist(err) {
+		t.Fatal("recovery should have released the claim", err)
+	}
+}
+
 func TestAnchoringAndSymlinksRefuseUnsafeMutation(t *testing.T) {
 	outside := t.TempDir()
 	write(t, filepath.Join(outside, "sentinel"), []byte("keep"))

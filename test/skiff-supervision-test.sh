@@ -38,7 +38,7 @@ EOF
 # apptainer converts the image archive to the SIF (the bubbles are stand-ins and run nothing).
 cat > "$test_dir/bin/apptainer" <<'EOF'
 #!/usr/bin/env bash
-case "$1" in build) echo "$*" >> "$HOME/.skiff/conversions"; : > "$3" ;; esac
+case "$1" in build) echo "$*" >> "$HOME/.skiff/conversions"; : > "$4" ;; esac
 exit 0
 EOF
 cat > "$test_dir/bin/srun" <<'EOF'
@@ -245,7 +245,8 @@ for mode in 7 0 early empty term termsteps; do
     # The step of a node's bubble asks for all the CPUs of the node (a step has one unless it
     # asks), because they are what the node advertises and the pods can use.
     if [ "$mode" != empty ] && [ "$mode" != early ]; then
-        grep -q -- '--exclusive --cpus-per-task=8 bash' "$HOME/.skiff/step-args" || { echo "$mode: the bubble's step did not ask for the node's CPUs: $(cat "$HOME/.skiff/step-args" 2>&1)" >&2; exit 1; }
+        grep -q -- '--exclusive --cpus-per-task=8 ' "$HOME/.skiff/step-args" || { echo "$mode: the bubble's step did not ask for the node's CPUs: $(cat "$HOME/.skiff/step-args" 2>&1)" >&2; exit 1; }
+        grep -Eq " env SKIFF_BUBBLE_OWNER=(${SLURM_JOB_ID}-[0-9a-f]{8}:[1-9][0-9]*) SKIFF_BUBBLE_WRAPPER=\\1 bash " "$HOME/.skiff/step-args" || { echo "$mode: the step did not tag its bubble process" >&2; exit 1; }
     fi
     # The clean-up's sweep finds nothing left to stop, and says nothing about it.
     if grep -q 'instance stop \[stop options' "$test_dir/$mode.log"; then
@@ -255,8 +256,9 @@ for mode in 7 0 early empty term termsteps; do
     # from its archive.
     if [ "$mode" != empty ]; then
         for a in "$arch" "$other"; do
-            grep -qx "build --force $HOME/.skiff/images/skiff-9.9.9-test-$a.sif docker-archive://$HOME/.skiff/images/skiff-9.9.9-test-$a.tar" "$HOME/.skiff/conversions" \
-                && grep -q "^Image: $HOME/.skiff/images/skiff-9.9.9-test-$a.sif\$" "$test_dir/$mode.log" \
+            grep -Fq "build --force --disable-cache $HOME/.skiff/images/skiff-9.9.9-test-$a.sif.tmp-" "$HOME/.skiff/conversions" \
+                && [ -f "$HOME/.skiff/images/skiff-9.9.9-test-$a.sif" ] \
+                && grep -Fxq "Image: $HOME/.skiff/images/skiff-9.9.9-test-$a.sif" "$test_dir/$mode.log" \
                 || { echo "$mode: the job did not prepare the release's image for $a: $(cat "$HOME/.skiff/conversions" 2>&1)" >&2; exit 1; }
         done
     fi
