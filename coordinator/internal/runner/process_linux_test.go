@@ -276,7 +276,7 @@ func TestGroupCancellationStopsDescendant(t *testing.T) {
 	defer tick.Stop()
 	for {
 		b, e := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
-		if os.IsNotExist(e) {
+		if os.IsNotExist(e) || errors.Is(e, syscall.ESRCH) {
 			break
 		}
 		if e != nil {

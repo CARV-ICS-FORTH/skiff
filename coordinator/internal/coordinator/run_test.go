@@ -63,7 +63,10 @@ func await(t *testing.T, ctx context.Context, p string) {
 }
 func TestPublicRunGracefulStopAndFailure(t *testing.T) {
 	for _, mode := range []string{"local", "ssh", "slurm"} {
-		for _, scenario := range []string{"term", "int", "failure", "timeout", "full", "no-ack", "runtime", "runtime-lease-fault"} {
+		for _, scenario := range []string{"term", "int", "failure", "timeout", "full", "full-cancel", "no-ack", "expired-step", "runtime", "runtime-lease-fault", "runtime-gate-cancel", "runtime-gate-release"} {
+			if scenario == "expired-step" && mode != "slurm" {
+				continue
+			}
 			if strings.HasPrefix(scenario, "runtime") && mode != "local" {
 				continue
 			}
@@ -113,12 +116,14 @@ exec env -i HOME="$HOME" PATH="$PATH" /bin/bash -c "$*"
 case "$*" in *hostnames*) printf 'controller\nworker\n';; *'-d show node'*) echo 'GresUsed=gpu:2(IDX:0-1)' ;; *) echo 'NodeName=node CPUTot=8';;esac
 `, 0700)
 				put(t, filepath.Join(bin, "srun"), `#!/bin/bash
+if [ "$SKIFF_TEST_SCENARIO" = expired-step ] && [ -e "$SKIFF_TEST_BASE/steps-closed" ];then echo 'Slurm job has expired' >&2;exit 1;fi
 while [ "$#" -gt 0 ];do case "$1" in -w) shift 2;; --*) shift;; *) break;;esac;done
 exec "$@"
 `, 0700)
 				put(t, filepath.Join(bin, "scancel"), `#!/bin/bash
 step=${@: -1};id=${step##*.};id=$((id+1))
 if [ -f "$SKIFF_TEST_BASE/task-$id" ];then kill -TERM "$(cat "$SKIFF_TEST_BASE/task-$id")";fi
+if [ "$SKIFF_TEST_SCENARIO" = expired-step ];then touch "$SKIFF_TEST_BASE/steps-closed";fi
 `, 0700)
 				put(t, filepath.Join(bin, "apptainer"), "#!/bin/sh\nexit 1\n", 0700)
 				put(t, filepath.Join(bin, "squeue"), `#!/bin/bash
@@ -127,7 +132,12 @@ case " $* " in *' -s '*) case " $* " in *' -w worker '*) echo 7001.1;;*) echo 70
 				put(t, filepath.Join(bin, "bash"), `#!/bin/bash
 case "${1:-}:${2:-}" in
  */skiff.sh:network-probe) if [ -n "${3:-}" ];then echo 'dev=eth0 mtu=9000 onlink=yes';else echo 'ip=192.0.2.2 dev=eth0 mtu=9000 speed=10000';fi; exit 0 ;;
- */skiff.sh:check) echo "$3" >> "$SKIFF_TEST_BASE/checks";exit 0 ;;
+ */skiff.sh:check)
+ echo "$3" >> "$SKIFF_TEST_BASE/checks"
+ touch "$SKIFF_TEST_BASE/check-started-$SKIFF_LAUNCH_NODE"
+ while [ ! -e "$SKIFF_TEST_BASE/check-release-$SKIFF_LAUNCH_NODE" ];do sleep 0.01;done
+ touch "$SKIFF_TEST_BASE/check-finished-$SKIFF_LAUNCH_NODE"
+ exit 0 ;;
  */skiff.sh:bubble)
  source "${1%/*}/skiff-bootstrap.sh"
  skiff_bootstrap_path "$HOME/.skiff"
@@ -171,7 +181,7 @@ exec /bin/bash "$@"
 					args = []string{filepath.Join(repo, "scripts/skiff.slurm")}
 				}
 				cmd := exec.Command("/bin/bash", args...)
-				cmd.Env = append(os.Environ(), "HOME="+home, "PATH="+bin+":"+os.Getenv("PATH"), "SKIFF_TMP_DIR="+filepath.Join(base, "scratch"), "SKIFF_JOB_ID=7001", "SKIFF_TIMING=1", "SKIFF_BOOTSTRAP_TIMEOUT="+map[bool]string{true: "2", false: "10"}[scenario == "timeout"], "SKIFF_LEASE_INTERVAL=1", "SKIFF_TEST_BASE="+base, "SKIFF_TEST_SCENARIO="+scenario, "SKIFF_TEST_MODE="+mode, "SLURM_JOB_ID=7001", "SLURM_JOB_NODELIST=nodes", "SLURM_SUBMIT_DIR="+repo, "SKIFF_PREFLIGHT="+map[bool]string{true: "full", false: "off"}[scenario == "full"], "SKIFF_IMAGE_DIGEST_CHECK=0")
+				cmd.Env = append(os.Environ(), "HOME="+home, "PATH="+bin+":"+os.Getenv("PATH"), "SKIFF_TMP_DIR="+filepath.Join(base, "scratch"), "SKIFF_JOB_ID=7001", "SKIFF_TIMING=1", "SKIFF_BOOTSTRAP_TIMEOUT="+map[bool]string{true: "2", false: "10"}[scenario == "timeout"], "SKIFF_LEASE_INTERVAL=1", "SKIFF_TEST_BASE="+base, "SKIFF_TEST_SCENARIO="+scenario, "SKIFF_TEST_MODE="+mode, "SLURM_JOB_ID=7001", "SLURM_JOB_NODELIST=nodes", "SLURM_SUBMIT_DIR="+repo, "SKIFF_PREFLIGHT="+map[bool]string{true: "full", false: "off"}[strings.HasPrefix(scenario, "full")], "SKIFF_IMAGE_DIGEST_CHECK=0")
 				if strings.HasPrefix(scenario, "runtime") {
 					executable, _ := os.Executable()
 					c := protocol.Config{Version: 1, Generation: "7001-1234abcd", Nodes: []string{"controller"}, Launcher: "local", ScriptPath: script, StateDir: root, ScratchDir: filepath.Join(base, "scratch"), Concurrency: 2, ProbeRoutes: true, OperationTimeoutSeconds: 2, BootstrapTimeoutSeconds: 5, CleanupTimeoutSeconds: 4, PollIntervalMilliseconds: 20}
@@ -179,6 +189,12 @@ exec /bin/bash "$@"
 					cmd.Path = executable
 					cmd.Args = []string{executable, "-test.run=^TestRuntimeHelper$"}
 					cmd.Env = append(cmd.Env, "SKIFF_LIVE_CONFIG="+string(raw))
+				}
+				if strings.Contains(scenario, "gate-") {
+					control := filepath.Join(base, "control")
+					os.Mkdir(control, 0700)
+					put(t, filepath.Join(control, "config.json"), `{"version":1,"generation":"7001-1234abcd","hold_launch_node":"controller","unknown_cleanup_node":""}`, 0600)
+					cmd.Env = append(cmd.Env, "SKIFF_ACCEPTANCE_CONTROL="+control)
 				}
 				cmd.Stdout = log
 				cmd.Stderr = log
@@ -192,9 +208,50 @@ exec /bin/bash "$@"
 						t.Log(string(b))
 					}
 				})
-				await(t, ctx, filepath.Join(base, "launched"))
+				if strings.Contains(scenario, "gate-") {
+					await(t, ctx, filepath.Join(base, "control/launch-held.json"))
+					if _, e := os.Stat(filepath.Join(base, "launched")); !os.IsNotExist(e) {
+						t.Fatal("controller launched before release", e)
+					}
+					if scenario == "runtime-gate-release" {
+						put(t, filepath.Join(base, "control/release.tmp"), "7001-1234abcd\n", 0600)
+						if e := os.Rename(filepath.Join(base, "control/release.tmp"), filepath.Join(base, "control/release")); e != nil {
+							t.Fatal(e)
+						}
+					}
+				}
+				if strings.HasPrefix(scenario, "full") {
+					host, _ := os.Hostname()
+					nodes := []string{host}
+					if mode != "local" {
+						nodes = []string{"controller", "worker"}
+					}
+					// Both remote checks must reach their gates without releasing
+					// either: a serial adapter cannot pass this assertion.
+					for _, node := range nodes {
+						await(t, ctx, filepath.Join(base, "check-started-"+node))
+					}
+					for _, path := range []string{filepath.Join(base, "launched"), filepath.Join(root, "startup-owner")} {
+						if _, e := os.Stat(path); !os.IsNotExist(e) {
+							t.Fatal("startup crossed held preflight", path, e)
+						}
+					}
+					if scenario == "full" {
+						if mode != "local" {
+							put(t, filepath.Join(base, "check-release-worker"), "release", 0600)
+							await(t, ctx, filepath.Join(base, "check-finished-worker"))
+							if _, e := os.Stat(filepath.Join(base, "launched")); !os.IsNotExist(e) {
+								t.Fatal("launch with controller check held", e)
+							}
+						}
+						put(t, filepath.Join(base, "check-release-"+nodes[0]), "release", 0600)
+					}
+				}
+				if scenario != "runtime-gate-cancel" && scenario != "full-cancel" {
+					await(t, ctx, filepath.Join(base, "launched"))
+				}
 				code := 1
-				if scenario != "timeout" {
+				if scenario != "timeout" && scenario != "runtime-gate-cancel" && scenario != "full-cancel" {
 					await(t, ctx, filepath.Join(root, "kubeconfig"))
 				}
 				switch scenario {
@@ -210,7 +267,7 @@ exec /bin/bash "$@"
 							t.Fatalf("public stop accepted uncertain cleanup: %v %s", e, output)
 						}
 					}
-				case "term", "full", "runtime":
+				case "term", "full", "full-cancel", "expired-step", "runtime", "runtime-gate-cancel", "runtime-gate-release":
 					code = 143
 					cmd.Process.Signal(syscall.SIGTERM)
 				case "int":
@@ -253,7 +310,22 @@ exec /bin/bash "$@"
 				}
 				replayJournal(t, root, mode, scenario)
 				data, _ := os.ReadFile(filepath.Join(base, "output"))
-				if !strings.Contains(string(data), "pods 8950") {
+				if strings.HasPrefix(scenario, "full") {
+					output := string(data)
+					start := strings.Index(output, "event=node_preflight_started ")
+					finish := strings.Index(output, "event=node_preflight_finished ")
+					launch := strings.Index(output, "event=controller_launch_started ")
+					if start < 0 {
+						t.Fatal("missing aggregate preflight start")
+					}
+					if scenario == "full" && (finish <= start || launch <= finish) {
+						t.Fatal("invalid preflight/launch marker order")
+					}
+					if scenario == "full-cancel" && (finish >= 0 || launch >= 0) {
+						t.Fatal("cancelled preflight reported successful completion or launch")
+					}
+				}
+				if scenario != "full-cancel" && !strings.Contains(string(data), "pods 8950") {
 					t.Error("resolved route MTU was not passed to preparation")
 				}
 			})
@@ -314,7 +386,7 @@ func replayJournal(t *testing.T, root, mode, scenario string) {
 			if mode != "local" {
 				nodes = []string{"controller", "worker"}
 			}
-			c := lifecycle.Config{Generation: row.Event.Generation, Nodes: nodes, Concurrency: 8, ProbeRoutes: true, FullPreflight: scenario == "full", OperationTimeout: 30 * time.Second, BootstrapTimeout: 10 * time.Second, CleanupTimeout: 180 * time.Second, PollInterval: time.Second}
+			c := lifecycle.Config{Generation: row.Event.Generation, Nodes: nodes, Concurrency: 8, ProbeRoutes: true, FullPreflight: strings.HasPrefix(scenario, "full"), OperationTimeout: 30 * time.Second, BootstrapTimeout: 10 * time.Second, CleanupTimeout: 180 * time.Second, PollInterval: time.Second}
 			if scenario == "timeout" {
 				c.BootstrapTimeout = 2 * time.Second
 			}

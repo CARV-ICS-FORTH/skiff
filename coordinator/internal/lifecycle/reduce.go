@@ -334,9 +334,18 @@ func (s *State) progress(out *[]Action) {
 			s.issue(out, ResolveNetwork, "", 0)
 		}
 	case PreparingNodes:
-		if s.checkNext < len(s.nodes) && !s.has(CheckNode) {
+		// Keep the all-node barrier while filling a bounded pool. Failed checks
+		// still collect the remaining node diagnostics; stopping never refills it.
+		active := 0
+		for _, a := range s.pending {
+			if a.Kind == CheckNode {
+				active++
+			}
+		}
+		for active < s.config.Concurrency && s.checkNext < len(s.nodes) {
 			n := s.nodes[s.checkNext].Name
 			s.checkNext++
+			active++
 			s.issue(out, CheckNode, n, 0)
 		}
 		if s.checkDone == len(s.nodes) && !s.has(AcquireOwnership) && !s.has(PrepareImages) {
