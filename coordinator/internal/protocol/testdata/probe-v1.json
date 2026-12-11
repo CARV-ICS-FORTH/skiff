@@ -1,0 +1,14 @@
+{
+  "version": 1,
+  "result": {
+    "action": {
+      "id": 2,
+      "generation": "7001-1234abcd",
+      "node": "controller",
+      "kind": "discover_controller",
+      "deadline_ns": 30000000000
+    },
+    "outcome": "success"
+  },
+  "probe": {"ip": "192.0.2.10", "device": "eth0", "mtu": 1500, "on_link": true, "speed_mbps": 10000}
+}

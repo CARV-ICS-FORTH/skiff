@@ -1,9 +1,108 @@
 #!/bin/bash
 set -euo pipefail
+# shellcheck source=scripts/skiff-bootstrap.sh
+source /usr/local/lib/skiff-bootstrap.sh
+skiff_startup_validate
+skiff_bootstrap_path /var/lib/skiff
 
 # Redirect all stdout and stderr to /var/log/entrypoint.log while keeping terminal output
 mkdir -p /var/log
 exec > >(tee -a /var/log/entrypoint.log) 2>&1
+
+skiff_timing_event() {
+    [ "${SKIFF_TIMING:-0}" = 1 ] || return 0
+    local event=${1:?timing event is required}
+    local detail=${2:-${SKIFF_ROLE:-}} job=${SKIFF_JOB_ID:-manual} host file epoch_ns utc
+    [[ $event =~ ^[a-z0-9_.-]+$ ]] || return 2
+    detail=${detail//$'\t'/ }
+    detail=${detail//$'\r'/ }
+    detail=${detail//$'\n'/ }
+    host=$(hostname)
+    mkdir -p "/var/lib/skiff/job-results/$job.timings"
+    file="/var/lib/skiff/job-results/$job.timings/entrypoint-${SKIFF_BUBBLE_ID:-unknown}-${host}-$$.tsv"
+    if [ ! -e "$file" ]; then
+        printf 'schema\tepoch_ns\tutc\tevent\trole\thost\tpid\tjob_id\tbubble_id\tdetail\n' > "$file"
+    fi
+    epoch_ns=$(date +%s%N)
+    utc=$(date -u +'%Y-%m-%dT%H:%M:%S.%NZ')
+    printf '1\t%s\t%s\t%s\tentrypoint\t%s\t%s\t%s\t%s\t%s\n' \
+        "$epoch_ns" "$utc" "$event" "$host" "$$" "$job" "${SKIFF_BUBBLE_ID:-}" "$detail" >> "$file"
+    printf 'SKIFF_STARTUP event=%s epoch_ns=%s role=entrypoint node=%s\n' \
+        "$event" "$epoch_ns" "$host"
+}
+skiff_timing_event process_started
+
+# Install cleanup before bootstrap waits or starting any daemon. Waiting workers
+# must accept the same graceful stop request as nodes that already run workloads.
+K3S_PID=""
+CSR_SIGN_PID=""
+SKIFFLET_PID=""
+PLAIDD_PID=""
+COREDNS_PID=""
+DRAIN_WAIT=25
+shutdown_daemons() {
+    local status=$? pid attempt drain_confirmed=1
+    local -a pending=() running=()
+    trap - EXIT
+    trap '' INT TERM
+    echo "Terminating cluster daemons..."
+    skiff_timing_event cleanup_started
+    # Preserve pod drain ordering when Skifflet has started; empty PIDs are normal
+    # during bootstrap and must never become kill/wait's all-processes argument.
+    if [ -n "$SKIFFLET_PID" ]; then
+        drain_confirmed=0
+        if kill -TERM "$SKIFFLET_PID" 2>/dev/null; then
+            for _ in $(seq 1 $((DRAIN_WAIT * 2))); do
+                kill -0 "$SKIFFLET_PID" 2>/dev/null || break
+                sleep 0.5
+            done
+            if ! kill -0 "$SKIFFLET_PID" 2>/dev/null; then
+                if wait "$SKIFFLET_PID" 2>/dev/null; then drain_confirmed=1; fi
+                SKIFFLET_PID=""
+            fi
+        fi
+    fi
+    [ -z "$SKIFFLET_PID" ] || pending+=("$SKIFFLET_PID")
+    for pid in "$PLAIDD_PID" "$K3S_PID" "$CSR_SIGN_PID" "$COREDNS_PID"; do
+        if [ -n "$pid" ]; then
+            kill -TERM "$pid" 2>/dev/null || true
+            pending+=("$pid")
+        fi
+    done
+    # Share the two-second grace period across the remaining daemons. Finish
+    # early once they have all exited and been reaped.
+    for ((attempt = 0; ${#pending[@]} > 0; attempt++)); do
+        running=()
+        for pid in "${pending[@]}"; do
+            if kill -0 "$pid" 2>/dev/null; then
+                running+=("$pid")
+            else
+                wait "$pid" 2>/dev/null || true
+            fi
+        done
+        pending=("${running[@]}")
+        if ((${#pending[@]} == 0 || attempt == 20)); then break; fi
+        sleep 0.1
+    done
+    for pid in "${pending[@]}"; do
+        kill -KILL "$pid" 2>/dev/null || true
+        wait "$pid" 2>/dev/null || true
+    done
+    skiff_timing_event cleanup_finished
+    # Instance init can outlive the entrypoint. Acknowledge drain after daemon
+    # cleanup only if Skifflet exited successfully before forced termination.
+    if [ "$drain_confirmed" -eq 1 ]; then
+        skiff_cleanup_publish "$SKIFF_BOOTSTRAP_DIR/entrypoint" "${SKIFF_BUBBLE_ID:-1}" "${SKIFF_LAUNCH_NODE:-$(hostname)}"
+    fi
+    kill -TERM 1 2>/dev/null || true
+    kill -KILL 1 2>/dev/null || true
+    exit "$status"
+}
+trap shutdown_daemons EXIT
+trap 'exit 143' TERM
+trap 'exit 130' INT
+echo $$ > /run/skiff-entrypoint.pid
+
 
 # A bubble started without a range of subordinate ids (the user has none in /etc/subuid) has a
 # user namespace of a single id: the user's own, root here. Apptainer unpacks an image (--unsquash,
@@ -64,16 +163,17 @@ sysctl -w net.ipv4.ip_forward=1
 
 # Wait for tap0 interface to appear (created by slirp4netns)
 echo "Waiting for tap0 interface..."
-TAP_WAIT=0
+skiff_timing_event tap_wait_started
 TAP_TIMEOUT=30
+TAP_WAIT_STARTED=$SECONDS
 while ! ip link show tap0 >/dev/null 2>&1; do
-    if [ "$TAP_WAIT" -ge "$TAP_TIMEOUT" ]; then
+    if [ "$((SECONDS - TAP_WAIT_STARTED))" -ge "$TAP_TIMEOUT" ]; then
         echo "ERROR: Timed out waiting for tap0 interface after ${TAP_TIMEOUT}s" >&2
         exit 1
     fi
     sleep 0.1
-    TAP_WAIT=$((TAP_WAIT + 1))
 done
+skiff_timing_event tap_ready
 
 # Ensure it is up
 ip link set tap0 up
@@ -88,9 +188,6 @@ if [[ "$UPLINK_ADDRESSES" != *"$PLAID_UPLINK_ADDRESS/"* ]]; then
     exit 1
 fi
 
-K3S_PID=""
-CSR_SIGN_PID=""
-
 # Start K3s if Controller
 if [ "$SKIFF_ROLE" = "controller" ]; then
     # The default storage: K3s applies what is in its manifests directory when it starts.
@@ -101,6 +198,7 @@ if [ "$SKIFF_ROLE" = "controller" ]; then
     sed "s|@VOLUMES_BASE@|${SKIFF_VOLUMES_BASE}|g" /usr/share/skiff/storage.yaml > /var/lib/rancher/k3s/server/manifests/skiff-storage.yaml
 
     echo "Starting K3s Server..."
+    skiff_timing_event k3s_starting
     # The node monitor's grace period is Kubernetes' own (50 s): Skifflet renews a node's
     # lease every 10 s, and with a grace period of 10 s a renewal a moment late under load
     # made the node NotReady and its pods not Ready.
@@ -142,32 +240,36 @@ if [ "$SKIFF_ROLE" = "controller" ]; then
         sleep 1
         K3S_WAIT=$((K3S_WAIT + 1))
     done
+    skiff_timing_event k3s_kubeconfig_ready
     
     # Export the CAs to the shared directory FIRST (their keys are NOT exported): server-ca for
     # node certificates, client-ca for Skifflet to know who calls the kubelet API.
-    echo "Copying server-ca.crt and client-ca.crt to /var/lib/skiff/tls..."
-    mkdir -p /var/lib/skiff/tls
+    echo "Copying server-ca.crt and client-ca.crt to ${SKIFF_BOOTSTRAP_DIR}/tls..."
+    mkdir -p "${SKIFF_BOOTSTRAP_DIR}/tls"
     for ca in client-ca server-ca; do
-        cp "/var/lib/rancher/k3s/server/tls/${ca}.crt" "/var/lib/skiff/tls/${ca}.crt.tmp"
-        chmod 644 "/var/lib/skiff/tls/${ca}.crt.tmp"
-        mv "/var/lib/skiff/tls/${ca}.crt.tmp" "/var/lib/skiff/tls/${ca}.crt"
+        cp "/var/lib/rancher/k3s/server/tls/${ca}.crt" "${SKIFF_BOOTSTRAP_DIR}/tls/${ca}.crt.tmp"
+        chmod 644 "${SKIFF_BOOTSTRAP_DIR}/tls/${ca}.crt.tmp"
+        mv "${SKIFF_BOOTSTRAP_DIR}/tls/${ca}.crt.tmp" "${SKIFF_BOOTSTRAP_DIR}/tls/${ca}.crt"
     done
 
     # Copy kubeconfig to shared directory AFTER server-ca is ready
-    echo "Copying kubeconfig to /var/lib/skiff..."
-    cp /etc/rancher/k3s/k3s.yaml /var/lib/skiff/kubeconfig.tmp
+    echo "Copying kubeconfig to ${SKIFF_BOOTSTRAP_DIR}..."
+    cp /etc/rancher/k3s/k3s.yaml "${SKIFF_BOOTSTRAP_DIR}/kubeconfig.tmp"
     # Replace 0.0.0.0 or 127.0.0.1 in kubeconfig server URL with actual HOST_IP
-    sed -i "s|https://0.0.0.0:6443|https://${HOST_IP}:6443|g" /var/lib/skiff/kubeconfig.tmp
-    sed -i "s|https://127.0.0.1:6443|https://${HOST_IP}:6443|g" /var/lib/skiff/kubeconfig.tmp
-    chmod 600 /var/lib/skiff/kubeconfig.tmp
-    mv /var/lib/skiff/kubeconfig.tmp /var/lib/skiff/kubeconfig
+    sed -i "s|https://0.0.0.0:6443|https://${HOST_IP}:6443|g" "${SKIFF_BOOTSTRAP_DIR}/kubeconfig.tmp"
+    sed -i "s|https://127.0.0.1:6443|https://${HOST_IP}:6443|g" "${SKIFF_BOOTSTRAP_DIR}/kubeconfig.tmp"
+    chmod 600 "${SKIFF_BOOTSTRAP_DIR}/kubeconfig.tmp"
+    mv "${SKIFF_BOOTSTRAP_DIR}/kubeconfig.tmp" "${SKIFF_BOOTSTRAP_DIR}/kubeconfig"
+
+    skiff_bootstrap_publish "$SKIFF_BOOTSTRAP_DIR"
+    skiff_timing_event credentials_published
 
     # Start background CSR signing loop on controller node IMMEDIATELY
     echo "Starting kubelet CSR signing loop..."
     (
         while true; do
             shopt -s nullglob
-            for csr_file in /var/lib/skiff/.certs/*/kubelet.csr; do
+            for csr_file in "${SKIFF_BOOTSTRAP_DIR}"/.certs/*/kubelet.csr; do
                 [ -f "$csr_file" ] || continue
                 cert_dir=$(dirname "$csr_file")
                 crt_file="${cert_dir}/kubelet.crt"
@@ -237,32 +339,29 @@ EOF
             COREDNS_WAIT=$((COREDNS_WAIT + 2))
         done
     ) &
+    COREDNS_PID=$!
 fi
 
-# Wait for kubeconfig and server-ca, ensuring server-ca matches kubeconfig's cluster CA
-echo "Waiting for /var/lib/skiff/kubeconfig and matching server-ca..."
-CA_WAIT=0
-CA_TIMEOUT=120
-while [ "$CA_WAIT" -lt "$CA_TIMEOUT" ]; do
-  if [ -f /var/lib/skiff/kubeconfig ] && [ -f /var/lib/skiff/tls/server-ca.crt ]; then
-    KUBECONFIG_CA_HASH=$(grep 'certificate-authority-data:' /var/lib/skiff/kubeconfig 2>/dev/null | awk '{print $2}' | base64 -d 2>/dev/null | sha256sum | awk '{print $1}')
-    SERVER_CA_HASH=$(sha256sum /var/lib/skiff/tls/server-ca.crt 2>/dev/null | awk '{print $1}')
-    if [ -n "$KUBECONFIG_CA_HASH" ] && [ -n "$SERVER_CA_HASH" ] && [ "$KUBECONFIG_CA_HASH" = "$SERVER_CA_HASH" ]; then
-      break
+# This generation's files can become visible separately on shared storage.
+echo "Waiting for controller credentials for $SKIFF_JOB_INSTANCE..."
+CA_TIMEOUT=${SKIFF_BOOTSTRAP_TIMEOUT:-300}
+CA_STARTED=$SECONDS
+skiff_timing_event shared_ca_wait_started "generation=$SKIFF_JOB_INSTANCE"
+while true; do
+    CA_STATUS=0
+    skiff_bootstrap_poll "$SKIFF_BOOTSTRAP_DIR" "$((SECONDS - CA_STARTED))" "$CA_TIMEOUT" || CA_STATUS=$?
+    if [ "$CA_STATUS" -eq 2 ]; then
+        echo "ERROR: Timed out waiting for controller credentials for $SKIFF_JOB_INSTANCE" >&2
+        exit 1
     fi
-  fi
-  sleep 1
-  CA_WAIT=$((CA_WAIT + 1))
+    [ "$CA_STATUS" -ne 0 ] || break
+    sleep 1
 done
-
-if [ "$CA_WAIT" -ge "$CA_TIMEOUT" ]; then
-  echo "ERROR: Timed out waiting for /var/lib/skiff/kubeconfig and matching server-ca after ${CA_TIMEOUT}s" >&2
-  exit 1
-fi
+skiff_timing_event shared_ca_ready
 
 # Generate per-node webhook certificate for skifflet with node IP SAN via CSR signed by controller
 NODE_NAME="$(hostname)"
-NODE_CERT_DIR="/var/lib/skiff/.certs/${NODE_NAME}"
+NODE_CERT_DIR="${SKIFF_BOOTSTRAP_DIR}/.certs/${NODE_NAME}"
 mkdir -p "${NODE_CERT_DIR}"
 
 cat > "${NODE_CERT_DIR}/kubelet.cnf" <<EOF
@@ -294,6 +393,7 @@ rm -f "${NODE_CERT_DIR}/kubelet.crt"
 openssl req -new -key "${NODE_CERT_DIR}/kubelet.key" -subj "/CN=skifflet" \
   -out "${NODE_CERT_DIR}/kubelet.csr.tmp" -config "${NODE_CERT_DIR}/kubelet.cnf"
 mv "${NODE_CERT_DIR}/kubelet.csr.tmp" "${NODE_CERT_DIR}/kubelet.csr"
+skiff_timing_event node_csr_created
 
 echo "Waiting for controller to sign kubelet certificate for ${NODE_NAME}..."
 CSR_WAIT=0
@@ -307,13 +407,19 @@ while [ ! -f "${NODE_CERT_DIR}/kubelet.crt" ]; do
     CSR_WAIT=$((CSR_WAIT + 1))
 done
 chmod 600 "${NODE_CERT_DIR}/kubelet.crt"
+skiff_timing_event node_certificate_ready
 
 # Wait for kube-dns service (Controller creates it via K3s, Nodes wait for it). This is the
 # first request of a node to the API server on the controller's host. Each request is bounded:
 # without a limit, one to a port that a firewall between the nodes drops never returns, and the
 # wait never times out. The wait is measured in seconds, not in requests.
 echo "Waiting for kube-dns service..."
-export KUBECONFIG=/var/lib/skiff/kubeconfig
+openssl verify -CAfile "$SKIFF_BOOTSTRAP_DIR/tls/server-ca.crt" -verify_ip "$HOST_IP" "${NODE_CERT_DIR}/kubelet.crt"
+CERT_KEY=$(openssl x509 -in "${NODE_CERT_DIR}/kubelet.crt" -pubkey -noout)
+NODE_KEY=$(openssl pkey -in "${NODE_CERT_DIR}/kubelet.key" -pubout)
+[ "$CERT_KEY" = "$NODE_KEY" ] || { echo 'ERROR: signed certificate key mismatch' >&2; exit 1; }
+
+export KUBECONFIG=${SKIFF_BOOTSTRAP_DIR}/kubeconfig
 API_SERVER="$(awk '$1 == "server:" {print $2; exit}' "$KUBECONFIG")"
 DNS_START=$SECONDS
 DNS_TIMEOUT=120
@@ -329,6 +435,7 @@ while ! DNS_ERROR="$(k3s kubectl --request-timeout=5s get service -n kube-system
     fi
     sleep 1
 done
+skiff_timing_event kube_dns_service_ready
 
 # The addresses of the API and DNS Services were derived from the Service network
 # before anything started; the cluster is the authority, so check what it created.
@@ -349,10 +456,10 @@ start_skifflet() {
         PAUSE_IMAGE_OPT=(--pause-image="${PAUSE_IMAGE}")
     fi
 
-    KUBECONFIG=/var/lib/skiff/kubeconfig \
+    KUBECONFIG=${SKIFF_BOOTSTRAP_DIR}/kubeconfig \
     APISERVER_KEY_LOCATION="${NODE_CERT_DIR}/kubelet.key" \
     APISERVER_CERT_LOCATION="${NODE_CERT_DIR}/kubelet.crt" \
-    APISERVER_CLIENT_CA_LOCATION=/var/lib/skiff/tls/client-ca.crt \
+    APISERVER_CLIENT_CA_LOCATION="${SKIFF_BOOTSTRAP_DIR}/tls/client-ca.crt" \
     VKUBELET_ADDRESS="${HOST_IP}" \
     skifflet \
       --apptainer=plaidtainer \
@@ -365,6 +472,7 @@ start_skifflet() {
     SKIFFLET_PID=$!
 }
 start_skifflet
+skiff_timing_event skifflet_started
 
 start_plaidd() {
     echo "Starting plaidd..."
@@ -374,7 +482,7 @@ start_plaidd() {
     local overlay_mtu=()
     [[ "${SKIFF_UPLINK_MTU:-}" =~ ^[0-9]+$ ]] && overlay_mtu=(--overlay-mtu="$SKIFF_UPLINK_MTU")
     plaidd \
-      --kubeconfig=/var/lib/skiff/kubeconfig \
+      --kubeconfig="${SKIFF_BOOTSTRAP_DIR}/kubeconfig" \
       --node-name="$(hostname)" \
       --cluster-cidr="$SKIFF_POD_CIDR" \
       --service-cidr="$SKIFF_SERVICE_CIDR" \
@@ -393,6 +501,7 @@ start_plaidd() {
     PLAIDD_PID=$!
 }
 start_plaidd
+skiff_timing_event plaidd_started
 
 # skifflet registers the Node first; Plaid then receives its /24 and creates plaid0.
 PLAID_WAIT=0
@@ -404,6 +513,7 @@ while ! plaidctl status >/dev/null 2>&1; do
     sleep 1
     PLAID_WAIT=$((PLAID_WAIT + 1))
 done
+skiff_timing_event plaidd_ready
 
 # Both the API Service and cluster DNS must work before the bubble reports
 # startup success. Plaidd translates Service traffic itself (there is no kube-proxy),
@@ -425,51 +535,7 @@ while true; do
     sleep 2
     NETWORK_WAIT=$((NETWORK_WAIT + 2))
 done
-
-# The pid file lets the host ask this script to stop gracefully (skiff.sh bubble_drain).
-echo $$ > /run/skiff-entrypoint.pid
-
-# How long Skifflet is given to stop the pods of the node (their PreStop hooks and grace
-# periods; it caps them itself at 20 s) before the daemons go: below the 30 s Slurm leaves a
-# job between the signal that ends it and the kill.
-DRAIN_WAIT=25
-
-shutdown_daemons() {
-    trap - EXIT INT TERM
-    echo "Terminating cluster daemons..."
-    # Skifflet first: it stops the pods, which need the network and the API server while
-    # they do. The others follow once it is done (or has not been in time).
-    kill -TERM "$SKIFFLET_PID" 2>/dev/null || true
-    for _ in $(seq 1 $((DRAIN_WAIT * 2))); do
-        kill -0 "$SKIFFLET_PID" 2>/dev/null || break
-        sleep 0.5
-    done
-    kill -TERM "$PLAIDD_PID" 2>/dev/null || true
-    if [ -n "$K3S_PID" ]; then
-        kill -TERM "$K3S_PID" 2>/dev/null || true
-    fi
-    if [ -n "$CSR_SIGN_PID" ]; then
-        kill -TERM "$CSR_SIGN_PID" 2>/dev/null || true
-    fi
-    sleep 2
-    kill -KILL "$SKIFFLET_PID" "$PLAIDD_PID" 2>/dev/null || true
-    if [ -n "$K3S_PID" ]; then
-        kill -KILL "$K3S_PID" 2>/dev/null || true
-    fi
-    if [ -n "$CSR_SIGN_PID" ]; then
-        kill -KILL "$CSR_SIGN_PID" 2>/dev/null || true
-    fi
-    wait "$SKIFFLET_PID" "$PLAIDD_PID" 2>/dev/null || true
-    if [ -n "$K3S_PID" ]; then
-        wait "$K3S_PID" 2>/dev/null || true
-    fi
-    if [ -n "$CSR_SIGN_PID" ]; then
-        wait "$CSR_SIGN_PID" 2>/dev/null || true
-    fi
-    kill -TERM 1 2>/dev/null || true
-    kill -KILL 1 2>/dev/null || true
-}
-trap shutdown_daemons EXIT INT TERM
+skiff_timing_event api_and_dns_ready
 
 # If explicit arguments were passed, run them; otherwise run daemon supervisor loop
 if [ "$#" -gt 0 ]; then
@@ -489,6 +555,7 @@ daemon_ended() {
 }
 
 echo "All daemons started successfully. Supervising cluster processes..."
+skiff_timing_event process_ready
 while true; do
     if [ "$SKIFF_ROLE" = "controller" ] && [ -n "$K3S_PID" ]; then
         if ! kill -0 "$K3S_PID" 2>/dev/null; then

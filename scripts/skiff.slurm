@@ -17,6 +17,8 @@
 # sbatch --nodes=4 --mem=64G --cpus-per-task=16 skiff.slurm.
 
 # Usage: sbatch skiff.slurm
+# Optional full environment diagnostics before launch: SKIFF_PREFLIGHT=full sbatch skiff.slurm
+# The default skips diagnostics; each bubble still prepares its current node resources.
 # The number of nodes allocated (N) determines the cluster size:
 # Node 0: Controller Bubble (ID 1)
 # Node 1..N-1: Node (Worker) Bubbles (ID 2..N)
@@ -25,6 +27,9 @@
 # srun. What the job does with its nodes is skiff_cluster in skiff.sh (which `skiff.sh start`
 # also runs, on a machine without Slurm).
 
+# Sourcing defines the existing Slurm operations for the optional Go adapter.
+# Only direct execution discovers a script/allocation and starts a cluster.
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then
 set -euo pipefail
 
 # Where skiff.sh is (a submitted job runs from a copy of this file).
@@ -74,6 +79,8 @@ source "$SKIFF_SCRIPT"
 # The job and its nodes.
 SKIFF_JOB_ID=${SLURM_JOB_ID:-}
 read -r -a SKIFF_NODES <<< "$(scontrol show hostnames "${SLURM_JOB_NODELIST:-}" | tr '\n' ' ')"
+
+fi
 
 # step_gpus NODE: the srun option that gives a step the GPUs the job has on NODE (nothing when it
 # has none). The job has them by what was asked for (--gpus-per-node, --gres) or because it is
@@ -127,7 +134,9 @@ skiff_launch_run() {
 # The step of a node's bubble: the node's CPUs and GPUs (what the pods can use).
 skiff_launch_bubble() {
     # shellcheck disable=SC2046 # (step_cpus and step_gpus are one option or nothing)
-    exec srun --nodes=1 -w "$1" --exclusive $(step_cpus "$1") $(step_gpus "$1") bash "$SKIFF_SCRIPT" bubble "$2"
+    exec srun --nodes=1 -w "$1" --exclusive $(step_cpus "$1") $(step_gpus "$1") \
+        env "SKIFF_BUBBLE_OWNER=$SKIFF_JOB_INSTANCE:$2" "SKIFF_BUBBLE_WRAPPER=$SKIFF_JOB_INSTANCE:$2" \
+        bash "$SKIFF_SCRIPT" bubble "$2"
 }
 
 # Tell the bubbles to stop, as a signal to the tasks of their steps and not to srun: a SIGTERM
@@ -136,19 +145,32 @@ skiff_launch_bubble() {
 # before the pods have been stopped. A signal to the step's tasks (scancel --signal) leaves the
 # step running while its bubble script drains the pods and stops its instance.
 skiff_launch_stop() {
-    local step signalled=1
+    local step state signalled=1
     if [ -n "${SLURM_JOB_ID:-}" ] && command -v squeue >/dev/null 2>&1 && command -v scancel >/dev/null 2>&1; then
-        for step in $(squeue -s -h -j "$SLURM_JOB_ID" -o %i 2>/dev/null | grep -vE '\.(batch|extern|interactive)$' || true); do
+        local query=(-s -h -j "$SLURM_JOB_ID" -o %i)
+        if [ -n "${1:-}" ]; then query+=(-w "$1"); fi
+        # Plain scancel has already told the tasks to stop. A second TERM can
+        # interrupt a slower node's drain after a faster bubble exits first.
+        state=$(squeue -h -j "$SLURM_JOB_ID" -o %T 2>/dev/null) || state=""
+        case "$state" in COMPLETING|CANCELLED|COMPLETED) return 0 ;; esac
+        for step in $(squeue "${query[@]}" 2>/dev/null | grep -vE '\.(batch|extern|interactive)$' || true); do
+            # A malformed scheduler record is not a command-line option or a
+            # licence to signal another allocation.
+            if [ -n "${1:-}" ]; then
+                [[ $step =~ ^${SLURM_JOB_ID}\.[0-9]+$ ]] || continue
+            fi
             scancel --signal=TERM "$step" 2>/dev/null && signalled=0
         done
     fi
     return "$signalled"
 }
 
-# (Slurm knows the job is running.)
-skiff_launch_checked() { :; }
+# (Slurm knows the job is running; no local launcher record is needed.)
+skiff_launch_prepared() { :; }
 
 # Slurm ends the job, and with it everything the job started.
 skiff_launch_end() { :; }
 
-skiff_cluster
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+    skiff_cluster
+fi

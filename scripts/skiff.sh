@@ -12,9 +12,9 @@
 #   skiff.sh run [HOST...] what `start` runs in the background: the job itself, in the foreground
 #   skiff.sh bubble ID    start and supervise the bubble of one node (the job runs it on each
 #                         node, with SKIFF_ROLE and CONTROLLER_IP in the environment)
-#   skiff.sh check [ROLE] what a node needs and whether it has it (the job runs it on every
-#                         node; run it yourself on a node first, for example
-#                         `srun -N1 skiff.sh check` on a Slurm cluster)
+#   skiff.sh check [ROLE] full environment diagnostics, run explicitly during installation
+#                         or with SKIFF_PREFLIGHT=full at startup, for example
+#                         `srun -N1 skiff.sh check` on a Slurm cluster
 #   skiff.sh download [--arch ARCH[,ARCH]] [IMAGE...]
 #                         put what a cluster needs on the shared home, from a node that
 #                         has Internet access (the login node): the Skiff image of this
@@ -45,6 +45,12 @@
 # Node PodCIDRs are not configured here: Kubernetes allocates them.
 
 # --- Defaults ---------------------------------------------------------------
+
+# Full environment diagnostics are an explicit installation/troubleshooting action.
+# Normal starts only prepare current node resources and verify runtime readiness.
+: "${SKIFF_PREFLIGHT:=off}"
+: "${SKIFF_STARTUP_CONCURRENCY:=8}"
+: "${SKIFF_BOOTSTRAP_TIMEOUT:=300}"
 
 # Pod network: split into one /24 per node by Kubernetes.
 : "${SKIFF_POD_CIDR:=10.244.0.0/16}"
@@ -139,6 +145,8 @@ skiff_use_tools
 # `skiff.sh tools` takes the tools from.
 case "${BASH_SOURCE[0]}" in */*) SKIFF_SCRIPT_DIR=${BASH_SOURCE[0]%/*} ;; *) SKIFF_SCRIPT_DIR=. ;; esac
 SKIFF_SCRIPT_DIR=$(cd "$SKIFF_SCRIPT_DIR" 2>/dev/null && pwd)
+# shellcheck source=scripts/skiff-bootstrap.sh
+source "$SKIFF_SCRIPT_DIR/skiff-bootstrap.sh"
 # This script, by its full path: what a job runs on its nodes (the home is shared).
 SKIFF_SCRIPT="$SKIFF_SCRIPT_DIR/${BASH_SOURCE[0]##*/}"
 SKIFF_IMAGE_REPOSITORY="carvicsforth/skiff"
@@ -182,6 +190,31 @@ SKIFF_IMAGE_CACHE="$SKIFF_STATE_DIR/.images"
 # claims of different jobs never share files and what a job left can be told from what
 # another left. Like the state directory it is fixed.
 SKIFF_VOLUMES_DIR="$SKIFF_STATE_DIR/volumes"
+
+# With SKIFF_TIMING=1, each supervisor/bubble process writes its own append-only
+# timing file. Separate writers avoid shared-filesystem append races. The bubble
+# entrypoint writes compatible records below the same per-job directory.
+skiff_timing_event() {
+    [ "${SKIFF_TIMING:-0}" = 1 ] || return 0
+    local role=${1:?timing role is required} event=${2:?timing event is required}
+    local detail=${3:-} job=${SKIFF_JOB_ID:-manual} host file epoch_ns utc
+    [[ $role =~ ^[a-z0-9_.-]+$ && $event =~ ^[a-z0-9_.-]+$ ]] || return 2
+    detail=${detail//$'\t'/ }
+    detail=${detail//$'\r'/ }
+    detail=${detail//$'\n'/ }
+    host=$(hostname)
+    mkdir -p "$SKIFF_STATE_DIR/job-results/$job.timings"
+    file="$SKIFF_STATE_DIR/job-results/$job.timings/host-${role}-${host}-${BASHPID:-$$}.tsv"
+    if [ ! -e "$file" ]; then
+        printf 'schema\tepoch_ns\tutc\tevent\trole\thost\tpid\tjob_id\tbubble_id\tdetail\n' > "$file"
+    fi
+    epoch_ns=$(date +%s%N)
+    utc=$(date -u +'%Y-%m-%dT%H:%M:%S.%NZ')
+    printf '1\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+        "$epoch_ns" "$utc" "$event" "$role" "$host" "${BASHPID:-$$}" "$job" "${BUBBLE_ID:-}" "$detail" >> "$file"
+    printf 'SKIFF_STARTUP event=%s epoch_ns=%s role=%s node=%s\n' \
+        "$event" "$epoch_ns" "$role" "$host"
+}
 
 # What VXLAN adds to every packet of the pod network.
 SKIFF_VXLAN_OVERHEAD=50
@@ -335,6 +368,13 @@ skiff_config_resolve() {
     SKIFF_DIRECT_SOCKET="$SKIFF_TMP_DIR/direct.sock"
 }
 
+# skiff_preflight_validate: reject misspelled startup modes before doing any work.
+skiff_preflight_validate() {
+    case "$SKIFF_PREFLIGHT" in off|full) return 0 ;; esac
+    echo "SKIFF_PREFLIGHT: \"$SKIFF_PREFLIGHT\" is not off or full" >&2
+    return 1
+}
+
 # skiff_config_validate [NODE_COUNT [HOST_IP...]]: check the configuration as a
 # whole, before anything starts, and report every problem found. NODE_COUNT and the
 # host addresses, when given, are checked against the networks too.
@@ -344,6 +384,8 @@ skiff_config_validate() {
     local nodes="${1:-0}" errors=0 pod_net pod_last svc_net svc_last
     shift || true
     skiff_config_resolve
+    skiff_preflight_validate || errors=$((errors + 1))
+    skiff_startup_validate || errors=$((errors + 1))
 
     if _skiff_cidr SKIFF_POD_CIDR "$SKIFF_POD_CIDR" 8 22; then
         pod_net=$_NET pod_last=$_LAST
@@ -559,6 +601,7 @@ skiff_record_cause() {
 
 # skiff_config_export: make the resolved values available to what is started.
 skiff_config_export() {
+    export SKIFF_PREFLIGHT
     export SKIFF_POD_CIDR SKIFF_SERVICE_CIDR SKIFF_CLUSTER_DOMAIN SKIFF_CLUSTER_DNS \
         SKIFF_OVERLAY_ENCRYPT SKIFF_API_SERVICE_IP SKIFF_UPLINK_MTU SKIFF_POD_MTU SKIFF_SLIRP_MTU SKIFF_TMP_DIR SKIFF_RDMA SKIFF_RDMA_DEVICE \
         SKIFF_DIRECT_ACK_TIMEOUT SKIFF_DIRECT_PORT_BASE
@@ -603,8 +646,16 @@ _skiff_has_id_range() {
 # _skiff_version TOOL: the dotted version a program reports with --version, empty if it
 # reports none.
 _skiff_version() {
-    local out re='([0-9]+(\.[0-9]+)+)'
+    local out re='([0-9]+(\.[0-9]+)+)' timing_start="" timing_end caller
+    if [ "${SKIFF_TIMING:-0}" = 1 ]; then timing_start=$(date +%s%N); fi
     out=$("$1" --version 2>/dev/null || true)
+    if [ -n "$timing_start" ]; then
+        timing_end=$(date +%s%N)
+        caller=${FUNCNAME[1]:-unknown}
+        skiff_timing_event command command_measured \
+            "command=${1##*/} --version caller=$caller duration_ns=$((timing_end - timing_start))" \
+            >/dev/null || true
+    fi
     if [[ "$out" =~ $re ]]; then printf '%s' "${BASH_REMATCH[1]}"; fi
 }
 
@@ -684,9 +735,8 @@ skiff_node_grant() {
 }
 
 # skiff_check_node [controller|node]: what a node needs before a bubble can start on it,
-# checked on the node itself (skiff.slurm runs it on every allocated node before
-# anything starts, a user can run it on a compute node before submitting, and each bubble
-# script checks again). Every problem is reported at once, each with what to do about
+# checked explicitly on the node itself during installation or when full startup
+# preflight is requested. Every problem is reported at once, each with what to do about
 # it; the role says which ports matter (the controller's API port), without one all do.
 #
 #   the programs, with their versions     (older than the qualified ones: reported, not refused)
@@ -696,15 +746,11 @@ skiff_node_grant() {
 #   the scratch directory                 (usable, node-local, and not another user's)
 skiff_check_node() {
     SKIFF_CHECK_WARNINGS=0
-    local role="${1:-}" tool missing="" errors=0 fstype owner host version qualified ports port
+    local role="${1:-}" tool missing="" errors=0 host version qualified
     host=$(hostname)
     for tool in $SKIFF_HOST_TOOLS; do
         command -v "$tool" >/dev/null 2>&1 || missing="$missing $tool"
     done
-    if [ -n "$missing" ]; then
-        echo "$host: required program(s) not found in PATH:$missing (Skiff needs: $SKIFF_HOST_TOOLS; ip is in iproute2. 'skiff.sh download', run on the login node, takes apptainer, slirp4netns and socat out of the Skiff image into $SKIFF_TOOLS_DIR; or install them with the system's package manager)" >&2
-        errors=$((errors + 1))
-    fi
     for tool in apptainer slirp4netns; do
         case "$missing" in *" $tool"*) continue ;; esac
         version=$(_skiff_version "$tool")
@@ -912,6 +958,23 @@ skiff_check_node() {
         fi
     fi
 
+    skiff_prepare_node "$role" || errors=$((errors + 1))
+    [ "$errors" -eq 0 ]
+}
+
+# skiff_prepare_node [ROLE]: current launch requirements, never version, namespace,
+# identity-mapping, GPU-driver, RDMA or registry diagnostics. These checks must run
+# even after a full pass: ports and scratch may have changed since that pass.
+skiff_prepare_node() {
+    local role="${1:-controller}" host tool missing="" errors=0 ports port
+    host=$(hostname)
+    for tool in $SKIFF_HOST_TOOLS; do
+        command -v "$tool" >/dev/null 2>&1 || missing="$missing $tool"
+    done
+    if [ -n "$missing" ]; then
+        echo "$host: required program(s) not found in PATH:$missing (Skiff needs: $SKIFF_HOST_TOOLS; ip is in iproute2. 'skiff.sh download', run on the login node, takes apptainer, slirp4netns and socat out of the Skiff image into $SKIFF_TOOLS_DIR; or install them with the system's package manager)" >&2
+        errors=$((errors + 1))
+    fi
     # The ports.
     case "$role" in
         controller) ports=$SKIFF_PORTS_CONTROLLER ;;
@@ -925,7 +988,20 @@ skiff_check_node() {
         fi
     done
 
-    # The scratch directory.
+    skiff_prepare_scratch || errors=$((errors + 1))
+    [ "$errors" -eq 0 ]
+}
+
+# skiff_prepare_scratch: also used by the supervisor before image conversion,
+# which may run on a different host from the bubbles with the SSH launcher.
+skiff_prepare_scratch() {
+    local host fstype errors=0
+    host=$(hostname)
+    # The scratch directory. Refuse links before making or reusing its contents.
+    if [ -L "$SKIFF_TMP_DIR" ]; then
+        echo "$host: SKIFF_TMP_DIR ($SKIFF_TMP_DIR) must not be a symbolic link" >&2
+        return 1
+    fi
     if ! skiff_private_dir SKIFF_TMP_DIR "$SKIFF_TMP_DIR"; then
         errors=$((errors + 1))
     else
@@ -1014,8 +1090,8 @@ skiff_check_images() {
 }
 
 # skiff_check [controller|node]: the command `skiff.sh check`: the configuration as a whole
-# and this node, with a verdict. skiff.slurm runs it on every allocated node; a user can run
-# it on a compute node before submitting (for example `srun -N1 skiff.sh check`).
+# and this node, with a verdict. Explicit checks always run the full diagnostics,
+# independently of SKIFF_PREFLIGHT (for example `srun -N1 skiff.sh check`).
 skiff_check() {
     local role="${1:-}" status=0
     case "$role" in ""|controller|node) ;; *) echo "usage: skiff.sh check [controller|node]" >&2; return 2 ;; esac
@@ -1221,15 +1297,43 @@ skiff_outer_network() {
 bubble_start_socat_relays() {
     # Only controller relays K3s 6443
     if [ "$SKIFF_ROLE" = "controller" ]; then
-        socat TCP4-LISTEN:6443,bind="${HOST_IP_DETECTED}",reuseaddr,fork TCP4:127.0.0.1:6443 &
+        SKIFF_RELAY_OWNER="$SKIFF_BUBBLE_OWNER" socat TCP4-LISTEN:6443,bind="${HOST_IP_DETECTED}",reuseaddr,fork TCP4:127.0.0.1:6443 &
         SOCAT_PID_6443=$!
         echo "Started K3s socat relay on ${HOST_IP_DETECTED}:6443/tcp"
     fi
 
     # All nodes relay kubelet 10250
-    socat TCP4-LISTEN:10250,bind="${HOST_IP_DETECTED}",reuseaddr,fork TCP4:127.0.0.1:10250 &
+    SKIFF_RELAY_OWNER="$SKIFF_BUBBLE_OWNER" socat TCP4-LISTEN:10250,bind="${HOST_IP_DETECTED}",reuseaddr,fork TCP4:127.0.0.1:10250 &
     SOCAT_PID_10250=$!
     echo "Started kubelet socat relay on ${HOST_IP_DETECTED}:10250/tcp"
+}
+
+_skiff_signal_relay_children() {
+    local signal=$1 processes pid found=1
+    processes=$(ps -u "$(id -u)" -o pid=) || return 1
+    for pid in $processes; do
+        if grep -Fzx -- "SKIFF_RELAY_OWNER=$SKIFF_BUBBLE_OWNER" "/proc/$pid/environ" >/dev/null 2>&1; then
+            found=0
+            kill -s "$signal" "$pid" 2>/dev/null || true
+        fi
+    done
+    return "$found"
+}
+
+bubble_stop_socat_relays() {
+    local pid
+    # Close the listeners first so they cannot accept further connections.
+    for pid in ${SOCAT_PID_6443:-} ${SOCAT_PID_10250:-}; do
+        kill -TERM "$pid" 2>/dev/null || true
+    done
+    # Forked relays inherit the tag even if they outlive the listeners.
+    if _skiff_signal_relay_children TERM; then
+        sleep 0.1
+        _skiff_signal_relay_children KILL || true
+    fi
+    for pid in ${SOCAT_PID_6443:-} ${SOCAT_PID_10250:-}; do
+        if ! _skiff_process_live "$pid"; then wait "$pid" 2>/dev/null || true; fi
+    done
 }
 
 # The direct path's socket factory (plaidctl socket-factory), from the same image and in the
@@ -1271,38 +1375,167 @@ bubble_handle_int() {
     exit $EXIT_CODE
 }
 
+# kill -0 also succeeds for zombies, whose instance has already exited. Waiting
+# the full drain budget for such a PID can consume Slurm's entire TERM grace.
+_skiff_process_live() {
+    local pid=$1 state
+    [[ "$pid" =~ ^[1-9][0-9]*$ ]] || return 1
+    state=$(ps -o stat= -p "$pid" 2>/dev/null) || return 1
+    state=${state//[[:space:]]/}
+    [[ -n "$state" && "$state" != Z* && "$state" != X* ]]
+}
+
+_skiff_process_start_ticks() {
+    local stat
+    local -a fields
+    IFS= read -r stat < "$1/stat" || return 1
+    # The parenthesized comm field can contain spaces and closing parentheses.
+    read -r -a fields <<< "${stat##*) }"
+    [[ ${fields[19]:-} =~ ^[1-9][0-9]{0,17}$ ]] || return 1
+    printf '%s\n' "${fields[19]}"
+}
+
+_skiff_record_bubble_start() {
+    local boot_id ticks
+    IFS= read -r boot_id < /proc/sys/kernel/random/boot_id || return 1
+    ticks=$(_skiff_process_start_ticks "/proc/$1") || return 1
+    (umask 077; set -o noclobber; printf '%s %s\n' "$boot_id" "$ticks" > "$SKIFF_BOOTSTRAP_DIR/.host-start-$BUBBLE_ID")
+}
+
+# The launcher supplies these identities before exec so a disconnected host
+# wrapper and its host-side helpers remain observable after the transport exits.
+_skiff_bubble_processes_gone() {
+    local identity=$1 proc_root=${2:-/proc} reporting_pid=${3:-} marker=${4:-SKIFF_BUBBLE_OWNER}
+    local processes pid state status uid proc scope="" peer_scope boot_id recorded_boot start_ticks="" ticks extra
+    # On a shared host, a pre-existing ssh-agent (or another non-dumpable
+    # process) can hide its environment. A process older than the launching
+    # wrapper on this boot could not have inherited the bubble's identity.
+    if IFS= read -r boot_id 2>/dev/null < "$proc_root/sys/kernel/random/boot_id" &&
+       read -r recorded_boot ticks extra 2>/dev/null < "${SKIFF_BOOTSTRAP_DIR:-}/.host-start-${identity##*:}" &&
+       [[ -n "$boot_id" && "$recorded_boot" == "$boot_id" && "$ticks" =~ ^[1-9][0-9]{0,17}$ && -z "$extra" ]]; then
+        start_ticks=$ticks
+    fi
+    # Host helpers inherit the bubble wrapper's cgroup. If the wrapper is
+    # reporting, unreadable processes in other cgroups are outside that scope.
+    # Always check readable tags, including helpers visible outside the scope.
+    if [ -n "$reporting_pid" ]; then
+        IFS= read -r scope 2>/dev/null < "$proc_root/$reporting_pid/cgroup" || scope=""
+        [[ "$scope" == 0::/* && "$scope" != 0::/ ]] || scope=""
+    fi
+    uid=$(id -u) || return 1
+    processes=$(ps -u "$uid" -o pid=,stat=) || return 1
+    while read -r pid state; do
+        [[ "$pid" =~ ^[1-9][0-9]*$ && -n "$state" ]] || return 1
+        [[ "$pid" == "$reporting_pid" ]] && continue
+        [[ "$state" == Z* || "$state" == X* ]] && continue
+        proc="$proc_root/$pid"
+        if grep -Fzx -- "$marker=$identity" "$proc/environ" >/dev/null 2>&1; then
+            printf 'Skiff host process %s still carries bubble identity %s\n' "$pid" "$identity" >&2
+            return 1
+        else
+            status=$?
+        fi
+        [[ "$status" -eq 1 || ! -d "$proc" ]] && continue
+        if [ -n "$scope" ] && IFS= read -r peer_scope 2>/dev/null < "$proc/cgroup" &&
+           [[ "$peer_scope" == 0::/* && "$peer_scope" != "$scope" && "$peer_scope" != "$scope/"* ]]; then
+            continue
+        fi
+        if [ -n "$start_ticks" ] && ticks=$(_skiff_process_start_ticks "$proc" 2>/dev/null) && (( ticks < start_ticks )); then
+            continue
+        fi
+        # ParaStation's psid forwarder runs with the job's effective UID, but
+        # retains root real and saved UIDs in the system service cgroup.
+        awk -v uid="$uid" '
+            FILENAME == ARGV[1] && $1 == "Name:" { psid = ($2 == "psid") }
+            FILENAME == ARGV[1] && $1 == "Uid:" { forwarder = ($2 == 0 && $3 == uid && $4 == 0 && $5 == uid) }
+            FILENAME == ARGV[2] && $0 == "0::/system.slice/psid.service" { service = 1 }
+            END { exit !(psid && forwarder && service) }
+        ' "$proc/status" "$proc/cgroup" 2>/dev/null || [[ ! -d "$proc" ]] || {
+            printf 'Could not verify environment of host process %s\n' "$pid" >&2
+            return 1
+        }
+    done <<< "$processes"
+}
+
+_skiff_instance_gone() {
+    local name=$1 inventory
+    # Require a fresh, successful inventory. Empty or malformed output is not
+    # evidence, and similarly named instances do not match this bubble.
+    inventory=$(apptainer instance list) || return 1
+    awk -v name="$name" '
+        NR == 1 { header = ($1 == "INSTANCE" && $2 == "NAME" && $3 == "PID"); next }
+        NF && ($1 == name || $2 !~ /^[1-9][0-9]*$/) { invalid = 1 }
+        END { exit !(header && !invalid) }
+    ' <<< "$inventory"
+}
+
+skiff_sweep_bubble() {
+    local bubble=$1 node=$2 name="bubble$1" status=0 err deadline=$((SECONDS + ${3:-0}))
+    # Transport exit does not stop a detached SSH bubble. Let its host wrapper
+    # finish the lease-driven drain before taking down the instance.
+    [ "$(cat "$SKIFF_STATE_DIR/startup-owner/instance" 2>/dev/null)" = "$SKIFF_JOB_INSTANCE" ] || return 1
+    until err=$(_skiff_bubble_processes_gone "$SKIFF_JOB_INSTANCE:$bubble" /proc "" SKIFF_BUBBLE_WRAPPER 2>&1); do
+        if [ "$deadline" -gt "$SECONDS" ] && skiff_cleanup_confirmed "$SKIFF_BOOTSTRAP_DIR" "$bubble" "$node"; then
+            # The wrapper can publish its receipt immediately before exiting.
+            [ "$(cat "$SKIFF_STATE_DIR/startup-owner/instance" 2>/dev/null)" = "$SKIFF_JOB_INSTANCE" ] || return 1
+            cat "$SKIFF_BOOTSTRAP_DIR/cleanup/$bubble"
+            return
+        fi
+        if (( SECONDS >= deadline )); then
+            printf '%s\n' "$err" >&2
+            printf 'WARNING: the last sweep deferred stopping %s on %s because its host wrapper may still be running\n' "$name" "$node" >&2
+            return 1
+        fi
+        sleep 0.25
+    done
+    [ "$(cat "$SKIFF_STATE_DIR/startup-owner/instance" 2>/dev/null)" = "$SKIFF_JOB_INSTANCE" ] || return 1
+    err=$(apptainer instance stop "$name" 2>&1 >/dev/null) || status=$?
+    if [ "$status" -ne 0 ] && [[ "$err" != *"no instance found"* ]]; then
+        printf "WARNING: the last sweep could not stop the bubble's instance %s on %s (apptainer instance stop %s: %s); it may still be running there\n" \
+            "$name" "$(hostname)" "$name" "${err%%$'\n'*}" >&2
+        return "$status"
+    fi
+
+    if ! _skiff_instance_gone "$name" || ! _skiff_bubble_processes_gone "$SKIFF_JOB_INSTANCE:$bubble"; then
+        printf 'WARNING: the last sweep could not verify cleanup of %s on %s\n' "$name" "$node" >&2
+        return 1
+    fi
+
+    [ "$(cat "$SKIFF_STATE_DIR/startup-owner/instance" 2>/dev/null)" = "$SKIFF_JOB_INSTANCE" ] || return 1
+    printf '%s %s %s\n' "$SKIFF_JOB_INSTANCE" "$bubble" "$node"
+}
+
 # bubble_drain: when the job is told to end (SIGTERM or SIGINT, not a failure), the bubble
 # stops its pods by their own termination sequence before anything is taken from under them:
 # its entrypoint is asked to shut down (it stops Skifflet first, which stops the pods, then
 # the other daemons), which needs the relays and slirp4netns still up, and this waits for the
 # instance to end, for no more than Slurm leaves between that signal and the kill.
 bubble_drain() {
-    [[ "${PID:-}" =~ ^[0-9]+$ ]] && kill -0 "$PID" 2>/dev/null || return 0
+    skiff_cleanup_confirmed "$SKIFF_BOOTSTRAP_DIR/entrypoint" "$BUBBLE_ID" "$SKIFF_LAUNCH_NODE" && return 0
+    _skiff_process_live "${PID:-}" || return 0
     echo "Stopping the pods of bubble $NAME..."
     timeout 10 apptainer exec --pwd / "instance://$NAME" sh -c 'kill -TERM "$(cat /run/skiff-entrypoint.pid)"' >/dev/null 2>&1 || return 0
     local i
     for i in $(seq 1 56); do
-        kill -0 "$PID" 2>/dev/null || return 0
+        skiff_cleanup_confirmed "$SKIFF_BOOTSTRAP_DIR/entrypoint" "$BUBBLE_ID" "$SKIFF_LAUNCH_NODE" && return 0
+        _skiff_process_live "$PID" || return 0
         sleep 0.5
     done
 }
 
 bubble_cleanup() {
-    local original_status=$?
-    trap - EXIT INT TERM
+    local original_status=$? stop_status=0 stop_error stop_mode=normal node
+    local -a stop_flags=()
+    trap - EXIT
+    trap '' INT TERM
+    skiff_timing_event bubble cleanup_started
     if [ "$EXIT_CODE" -eq 0 ] && [ "$original_status" -ne 0 ]; then
         EXIT_CODE=$original_status
     fi
     case "$EXIT_CODE" in 143|130) bubble_drain ;; esac
+    skiff_timing_event bubble drain_finished
     echo "Cleaning up Bubble $NAME..."
-    if [[ -n ${SOCAT_PID_6443:-} ]]; then
-        kill "$SOCAT_PID_6443" 2>/dev/null || true
-        wait "$SOCAT_PID_6443" 2>/dev/null || true
-    fi
-    if [[ -n ${SOCAT_PID_10250:-} ]]; then
-        kill "$SOCAT_PID_10250" 2>/dev/null || true
-        wait "$SOCAT_PID_10250" 2>/dev/null || true
-    fi
+    bubble_stop_socat_relays
 
     if [[ -n ${OVERLAY_HELPER_PID:-} ]]; then
         kill "$OVERLAY_HELPER_PID" 2>/dev/null || true
@@ -1316,10 +1549,32 @@ bubble_cleanup() {
         kill "$SLIRP_PID" 2>/dev/null || true
         wait "$SLIRP_PID" 2>/dev/null || true
     fi
+    node=${SKIFF_LAUNCH_NODE:-$(hostname)}
+    # The entrypoint receipt proves pod drain and daemon cleanup. At that point
+    # a graceful signal to the namespace init can add a wait for leftover
+    # processes. Force only the instance belonging to the current claim.
+    if skiff_cleanup_confirmed "$SKIFF_BOOTSTRAP_DIR/entrypoint" "$BUBBLE_ID" "$node" &&
+       [ "$(cat "$SKIFF_STATE_DIR/startup-owner/instance" 2>/dev/null)" = "$SKIFF_JOB_INSTANCE" ]; then
+        stop_flags=(--force)
+        stop_mode=force
+    fi
     # (When the instance is gone already, Apptainer answers "no instance found" with its usage
     # text on stdout, which does not belong in the job's output.)
-    apptainer instance stop "$NAME" >/dev/null 2>&1 || true
+    skiff_timing_event bubble instance_stop_started "mode=$stop_mode"
+    stop_error=$(apptainer instance stop "${stop_flags[@]}" "$NAME" 2>&1 >/dev/null) || stop_status=$?
+    if [[ "$stop_error" == *"no instance found"* ]]; then stop_status=0; fi
+    skiff_timing_event bubble instance_stop_finished "status=$stop_status"
     rm -f "$SLIRP_SOCK" "$OVERLAY_HANDOFF" "$DIRECT_SOCKET" 2>/dev/null || true
+    if [ "$stop_status" -ne 0 ]; then
+        echo "WARNING: bubble cleanup could not stop $NAME: ${stop_error%%$'\n'*}" >&2
+    elif ! _skiff_instance_gone "$NAME"; then
+        echo "WARNING: bubble cleanup could not verify instance $NAME stopped" >&2
+    elif _skiff_bubble_processes_gone "$SKIFF_BUBBLE_OWNER" /proc "$BASHPID"; then
+        skiff_cleanup_publish "$SKIFF_BOOTSTRAP_DIR" "$BUBBLE_ID" "$node"
+    else
+        echo "WARNING: bubble cleanup could not verify host helpers stopped for $NAME" >&2
+    fi
+    skiff_timing_event bubble cleanup_finished
     exit "${EXIT_CODE:-0}"
 }
 
@@ -1347,23 +1602,49 @@ bubble_send_slirp_command() {
     return 1
 }
 
+# skiff_prepare_bubble ROLE: optional diagnostics and mandatory launch preparation.
+skiff_prepare_bubble() {
+    local role="$1"
+    # A full supervisor pass belongs to this job instance only. A direct bubble
+    # with full preflight runs the standalone diagnostics itself; normal starts
+    # never invoke them. Current ports/scratch are still checked on every launch.
+    if [ "$SKIFF_PREFLIGHT" = full ] && { [ -z "${SKIFF_JOB_INSTANCE:-}" ] || [ "${SKIFF_PREFLIGHT_CHECKED_JOB:-}" != "$SKIFF_JOB_INSTANCE" ]; }; then
+        skiff_check "$role" || return 1
+    fi
+    skiff_prepare_node "$role" || return 1
+    skiff_timing_event bubble runtime_prepared "preflight=$SKIFF_PREFLIGHT"
+}
+
 # skiff_bubble ID: start the bubble of one node and supervise it until something ends.
 skiff_bubble() {
     BUBBLE_ID=${1:-1}
+    # Linux exposes the wrapper's initial environment in /proc. Keep this
+    # marker on the wrapper itself and use SKIFF_BUBBLE_OWNER for its children.
+    unset SKIFF_BUBBLE_WRAPPER
 
     NAME="bubble$BUBBLE_ID"
+    skiff_timing_event bubble process_started
 
     # The cluster configuration arrives in the environment from skiff.slurm; checking it
     # again here costs nothing and covers a bubble started by hand.
     skiff_config_validate || exit 1
     skiff_config_export
-    # The host programs the script uses (the API and kubelet are published on the host
-    # address through socat relays, without which the other nodes cannot reach this one) and
-    # the scratch directory; skiff.slurm has checked them already, this covers a bubble
-    # started by hand.
-    skiff_check_node "${SKIFF_ROLE:-controller}" || exit 1
+    skiff_prepare_bubble "${SKIFF_ROLE:-controller}" || exit 1
     # The job's volume directory comes from skiff.slurm; a bubble started by hand makes one.
-    if [ -z "${SKIFF_JOB_INSTANCE:-}" ]; then SKIFF_JOB_INSTANCE=$(skiff_new_instance_id); export SKIFF_JOB_INSTANCE; fi
+    if [ -z "${SKIFF_JOB_INSTANCE:-}" ]; then
+        if [ "${SKIFF_ROLE:-controller}" != controller ]; then
+            echo 'ERROR: a direct worker requires its controller SKIFF_JOB_INSTANCE' >&2
+            exit 1
+        fi
+        SKIFF_JOB_INSTANCE=$(skiff_new_instance_id); export SKIFF_JOB_INSTANCE
+        skiff_bootstrap_path "$SKIFF_STATE_DIR" || exit 1
+        mkdir -p "$SKIFF_STATE_DIR/bootstrap"
+        (umask 077; mkdir "$SKIFF_BOOTSTRAP_DIR") || exit 1
+    fi
+    skiff_bootstrap_path "$SKIFF_STATE_DIR" || exit 1
+    _skiff_record_bubble_start "$BASHPID" || echo 'WARNING: could not record the bubble host process start' >&2
+    export SKIFF_BUBBLE_OWNER="$SKIFF_JOB_INSTANCE:$BUBBLE_ID"
+    SKIFF_LAUNCH_NODE=${SKIFF_LAUNCH_NODE:-$(hostname)}
     skiff_outer_network "$BUBBLE_ID"
     CIDR="$SKIFF_OUTER_CIDR"
     DNS_ADDR="$SKIFF_OUTER_DNS"
@@ -1442,6 +1723,7 @@ skiff_bubble() {
     apptainer exec "${SKIFF_HELPER_OPTIONS[@]}" "$BUBBLE_IMAGE" /usr/local/bin/plaidctl overlay-socket \
         --bind "$HOST_IP_DETECTED" --port "$OVERLAY_PORT" --handoff "$OVERLAY_HANDOFF" --timeout 10m &
     OVERLAY_HELPER_PID=$!
+    skiff_timing_event bubble overlay_helper_started
     bubble_start_socket_factory
 
     # --ignore-fakeroot-command: without a range of subordinate ids Apptainer maps only the user's own
@@ -1458,6 +1740,7 @@ skiff_bubble() {
     local nv=()
     skiff_node_grant
     if [ -n "$SKIFF_NODE_GPUS" ]; then nv=(--nv); fi
+    skiff_timing_event bubble instance_run_started
     apptainer instance run \
     	--fakeroot \
     	--ignore-fakeroot-command \
@@ -1480,9 +1763,9 @@ skiff_bubble() {
     	--env HOST_IP="$HOST_IP_DETECTED" \
     	--env SKIFF_OVERLAY_HANDOFF="$OVERLAY_HANDOFF" \
     	--env PLAID_DIRECT_SOCKET="$DIRECT_SOCKET" \
-    	--env PLAID_DIRECT_KEY_FILE=/var/lib/skiff/kubeconfig \
-    	--env PLAID_OVERLAY_SECRET_FILE=/var/lib/skiff/overlay-secret \
-    	--env PLAID_OVERLAY_KEY_FILE="$( [ "$SKIFF_OVERLAY_ENCRYPT" = 1 ] && echo /var/lib/skiff/overlay-key )" \
+    --env PLAID_DIRECT_KEY_FILE="/var/lib/skiff/bootstrap/$SKIFF_JOB_INSTANCE/kubeconfig" \
+    --env PLAID_OVERLAY_SECRET_FILE=/var/lib/skiff/overlay-secret \
+    --env PLAID_OVERLAY_KEY_FILE="$( [ "$SKIFF_OVERLAY_ENCRYPT" = 1 ] && echo /var/lib/skiff/overlay-key )" \
     	--env PLAID_DIRECT_ACK_TIMEOUT="$SKIFF_DIRECT_ACK_TIMEOUT" \
     	--env PLAID_DIRECT_PORT_BASE="$SKIFF_DIRECT_PORT_BASE" \
     	--env SKIFF_SLIRP_API="/root/.skiff/slirp-${NAME}.sock" \
@@ -1503,11 +1786,17 @@ skiff_bubble() {
     	--env PLAID_RDMA_INTERFACE="${RDMA_INTERFACE:-}" \
     	--env SKIFF_TMP_DIR="$SKIFF_TMP_DIR" \
     	--env SKIFF_JOB_INSTANCE="$SKIFF_JOB_INSTANCE" \
+        --env SKIFF_LAUNCH_NODE="$SKIFF_LAUNCH_NODE" \
+        --env SKIFF_BOOTSTRAP_TIMEOUT="$SKIFF_BOOTSTRAP_TIMEOUT" \
     	--env SKIFF_NODE_CPUS="$SKIFF_NODE_CPUS" \
     	--env SKIFF_NODE_MEMORY="$SKIFF_NODE_MEMORY" \
-    	--env SKIFF_NODE_GPUS="$SKIFF_NODE_GPUS" \
-    	"$BUBBLE_IMAGE" \
-    	"$NAME"
+	--env SKIFF_NODE_GPUS="$SKIFF_NODE_GPUS" \
+	--env SKIFF_TIMING="${SKIFF_TIMING:-0}" \
+	--env SKIFF_JOB_ID="${SKIFF_JOB_ID:-manual}" \
+	--env SKIFF_BUBBLE_ID="$BUBBLE_ID" \
+	"$BUBBLE_IMAGE" \
+	"$NAME"
+    skiff_timing_event bubble instance_run_returned
 
     PID=""
     for i in {1..20}; do
@@ -1524,6 +1813,7 @@ skiff_bubble() {
         echo "Error: Failed to retrieve PID for Apptainer instance $NAME" >&2
         exit 1
     fi
+    skiff_timing_event bubble instance_pid_found
 
     # Userlevel networking. slirp4netns costs time per packet, so its link to the bubble has the
     # largest MTU it takes (SKIFF_SLIRP_MTU), and Plaid's plaid0 the same. slirp4netns sends
@@ -1549,6 +1839,7 @@ skiff_bubble() {
     esac
     slirp4netns --configure --cidr="$CIDR/24" --mtu="$SKIFF_SLIRP_MTU" --api-socket "$SLIRP_SOCK" "${SLIRP_LIMITS[@]}" "$PID" tap0 &
     SLIRP_PID=$!
+    skiff_timing_event bubble slirp_started
 
     # Forward ports based on Role
     # 10250: Kubelet (TCP) - All
@@ -1570,6 +1861,7 @@ skiff_bubble() {
     bubble_start_socat_relays
 
     echo "Bubble $NAME started successfully."
+    skiff_timing_event bubble host_network_ready
 
     # Supervise slirp, container instance, and socat relays continuously. The overlay
     # helper is not a daemon: it ends by itself once plaidd has its socket. Exiting cleanly
@@ -1703,22 +1995,9 @@ skiff_bubble() {
 }
 
 # --- The cluster of a job ------------------------------------------------------------
-# skiff_cluster is what a job does with its nodes: check them, start the controller's bubble and
-# then the others', supervise them, and stop them all when one ends or the job is told to end,
-# recording why. It runs in the job's supervisor: the batch script of a Slurm job (skiff.slurm),
-# or `skiff.sh run` (which `skiff.sh start` runs in the background) on a machine without Slurm.
-# What it needs from them is the job's launcher:
-#
-#   SKIFF_JOB_ID                        the job (a number)
-#   SKIFF_NODES                         its nodes, in order (an array; the first is the controller)
-#   skiff_launch_run NODE SECS CMD...   run a command on a node and wait for it, for no more than
-#                                       SECS seconds (0: no limit)
-#   skiff_launch_bubble NODE ID         run the node's bubble (skiff.sh bubble ID) with the
-#                                       environment it is given; it ends when the bubble ends
-#   skiff_launch_checked                the nodes passed their checks: the bubbles start next
-#   skiff_launch_stop                   tell the bubbles to stop their pods and end; fails when it
-#                                       could not, and then their processes are sent TERM
-#   skiff_launch_end                    what the launcher does last, once the cluster is gone
+# The public wrappers resolve configuration and exec the Go lifecycle owner.
+# Slurm's command primitives remain in skiff.slurm for the internal dispatcher;
+# Bash does not maintain a competing supervisor, probe pool or lease renewer.
 
 SKIFF_JOB_RESULTS_DIR="$SKIFF_STATE_DIR/job-results"
 
@@ -1742,204 +2021,48 @@ _skiff_one_cluster() {
             return 1
         fi
     fi
-    if skiff_launcher_running && [ "$SKIFF_RUNNING_JOB" != "${SKIFF_JOB_ID:-}" ]; then
+    local launcher_status=0
+    skiff_launcher_running || launcher_status=$?
+    [ "$launcher_status" -ne 3 ] || return 1
+    if [ "$launcher_status" -eq 0 ] && [ "$SKIFF_RUNNING_JOB" != "${SKIFF_JOB_ID:-}" ]; then
         echo "ERROR: Another Skiff cluster is already running (job $SKIFF_RUNNING_JOB, started with skiff.sh start on $SKIFF_RUNNING_HOST)." >&2
         echo "Only one active Skiff cluster is allowed. Stop it with 'skiff.sh stop' first." >&2
         return 1
     fi
 }
 
-_skiff_cluster_term() {
-    SKIFF_EXIT_CODE=143
-    skiff_record_cause "the supervisor of job ${SKIFF_JOB_ID:-unknown}" "received SIGTERM: the job was told to end (cancelled, stopped, or at its time limit)"
-    exit $SKIFF_EXIT_CODE
-}
-_skiff_cluster_int() {
-    SKIFF_EXIT_CODE=130
-    skiff_record_cause "the supervisor of job ${SKIFF_JOB_ID:-unknown}" "received SIGINT"
-    exit $SKIFF_EXIT_CODE
-}
-
-# _skiff_sweep_bubble DIR JOB ID: the last sweep of a job's shutdown on a node, run there: the
-# process group of the bubble the launcher recorded in DIR (a bubble on another host, over ssh,
-# which the supervisor's kill does not reach) and the bubble instance that a killed bubble left
-# behind, by its name (the user may run other instances on the node). Normally each bubble has
-# stopped its own, and Apptainer then answers "no instance found" (with its usage text on
-# stdout): nothing of that belongs in the job's output. Any other failure leaves the bubble's
-# instance running (its daemons, its pods, its ports) and is said, on one line.
-_skiff_sweep_bubble() {
-    local pidfile="$1/$2.bubble$3.pid" name="bubble$3" err status=0
-    [ ! -s "$pidfile" ] || kill -KILL -- "-$(cat "$pidfile")" 2>/dev/null || true
-    err=$(apptainer instance stop "$name" 2>&1 >/dev/null) || status=$?
-    if [ "$status" -ne 0 ] && [[ "$err" != *"no instance found"* ]]; then
-        err=${err%%$'\n'*}
-        echo "WARNING: the last sweep could not stop the bubble's instance $name on $(hostname) (apptainer instance stop $name: ${err:-exit status $status}); it may still be running there"
-    fi
-    return 0
-}
-
-_skiff_cluster_cleanup() {
-    local original_status=$? wait_count=0 any_alive=0 pid i status
-    trap - EXIT INT TERM
-    if [ "$SKIFF_EXIT_CODE" -eq 0 ] && [ "$original_status" -ne 0 ]; then
-        SKIFF_EXIT_CODE=$original_status
-    fi
-    echo "Shutting down Skiff cluster (Job ID: ${SKIFF_JOB_ID:-})..."
-    # The bubbles are told to stop by the launcher (they stop their pods first, see bubble_drain:
-    # about 30 s); when it cannot tell them, their processes here are sent TERM.
-    if ! skiff_launch_stop; then
-        for pid in "${SKIFF_BG_PIDS[@]}"; do
-            kill -TERM "$pid" 2>/dev/null || true
-        done
-    fi
-    while [ $wait_count -lt 40 ]; do
-        any_alive=0
-        for pid in "${SKIFF_BG_PIDS[@]}"; do
-            if kill -0 "$pid" 2>/dev/null; then
-                any_alive=1
-                break
-            fi
-        done
-        if [ $any_alive -eq 0 ]; then
-            break
-        fi
-        sleep 1
-        wait_count=$((wait_count + 1))
-    done
-    # What is still there is killed: the process group, where the launcher made the bubble one
-    # (what the bubble script started dies with it), otherwise the process.
-    for pid in "${SKIFF_BG_PIDS[@]}"; do
-        if [ "$(ps -o pgid= -p "$pid" 2>/dev/null | tr -d ' ')" = "$pid" ]; then
-            kill -KILL -- "-$pid" 2>/dev/null || true
-        else
-            kill -KILL "$pid" 2>/dev/null || true
-        fi
-    done
-    # A bubble that had to be killed did not act on its being told to stop: its output, which the
-    # launcher may have in a file of its own, is kept for finding out why, as it is when the job
-    # failed (see skiff_launch_end).
-    if [ "$any_alive" -eq 1 ] || { [ "$SKIFF_EXIT_CODE" -ne 0 ] && [ "$SKIFF_EXIT_CODE" -ne 143 ]; }; then
-        SKIFF_KEEP_BUBBLE_OUTPUT=1
-    fi
-    # A last sweep on each node (_skiff_sweep_bubble), in this script, so that it finds Apptainer
-    # where the bubble did. What the launcher itself says about it (a Slurm step that cannot
-    # start in a job that is ending, for one) is not the job's; a sweep that did not end is.
-    for i in "${!SKIFF_NODES[@]}"; do
-        status=0
-        skiff_launch_run "${SKIFF_NODES[$i]}" 15 bash -c 'source "$1"; shift; _skiff_sweep_bubble "$@"' _ "$SKIFF_SCRIPT" "$SKIFF_LAUNCHER_DIR" "${SKIFF_JOB_ID:-unknown}" "$((i + 1))" 2>/dev/null || status=$?
-        [ "$status" -ne 137 ] || echo "WARNING: the last sweep on ${SKIFF_NODES[$i]} did not end within 15 s: its bubble's instance (bubble$((i + 1))) may still be running there" >&2
-    done
-    rm -rf "$SKIFF_STATE_DIR/kubeconfig" "$SKIFF_STATE_DIR/tls" "$SKIFF_STATE_DIR/.certs" "$SKIFF_STATE_DIR/overlay-secret" "$SKIFF_STATE_DIR/overlay-key" "$SKIFF_STATE_DIR"/slirp-*.sock 2>/dev/null || true
-    wait 2>/dev/null || true
-    echo "Cluster cleanup complete."
-    if [ -f "$SKIFF_JOB_RESULTS_DIR/${SKIFF_JOB_ID:-unknown}.cause" ]; then
-        echo "The cause of the shutdown is recorded in $SKIFF_JOB_RESULTS_DIR/${SKIFF_JOB_ID:-unknown}.cause"
-    fi
-    _skiff_record_job_exit "${SKIFF_EXIT_CODE:-1}"
-    skiff_launch_end
-    exit "${SKIFF_EXIT_CODE:-0}"
-}
-
-# _skiff_cluster_bubble_ended PID: a bubble's process ended while the cluster runs: the job ends.
-_skiff_cluster_bubble_ended() {
-    local pid="$1" status i node=""
-    if wait "$pid" 2>/dev/null; then
-        status=1
-    else
-        status=$?
-    fi
-    echo "ERROR: A Skiff bubble process (PID $pid) terminated unexpectedly with exit code $status!" >&2
-    # The bubble's own script records what it saw first; this is the cause only when it
-    # could not (it was killed before it noticed anything).
-    for i in "${!SKIFF_BG_PIDS[@]}"; do [ "${SKIFF_BG_PIDS[$i]}" = "$pid" ] && node="${SKIFF_BG_NODES[$i]}"; done
-    skiff_record_cause "the process of the bubble on ${node:-a node} (PID $pid)" "$(skiff_describe_status "$status")" "this is the first failure recorded; see the output above for the bubble's own account"
-    SKIFF_EXIT_CODE="$status"
-    exit "$status"
-}
-
-skiff_cluster() {
-    local num_nodes=${#SKIFF_NODES[@]} i role node problems=0 wait_time=0 max_wait bubble_id pid
-    mkdir -p "$SKIFF_JOB_RESULTS_DIR"
-    trap '_skiff_record_job_exit $?; skiff_launch_end' EXIT
-    # The cause of a shutdown (skiff_record_cause) belongs to this job only.
-    rm -f "$SKIFF_JOB_RESULTS_DIR/${SKIFF_JOB_ID:-unknown}.cause"
-    if [ "$num_nodes" -eq 0 ]; then
-        echo "The job has no nodes (skiff.slurm must be run via sbatch/srun)." >&2
-        exit 1
-    fi
-
-    # The controller's address, on the network SKIFF_NETWORK chooses (the workers find their own
-    # address on the route to it, so this chooses the network for all). Only the line of the probe
-    # is used: the launcher may add other output of its own or of the node's libraries.
-    local controller_node=${SKIFF_NODES[0]} controller_net probes="" mtu
-    controller_net=$(skiff_launch_run "$controller_node" 0 bash "$SKIFF_SCRIPT" network-probe | grep -E '^ip=[0-9.]+ dev=[^ ]+ mtu=[0-9]+ speed=[0-9]+$' | sed -n 1p || true)
+# Configuration and image preparation remain shell operations; Go owns lifecycle.
+skiff_coordinator_resolve() {
+    local controller_net=$1 probes=$2 count=$3 mtu
+    if [ "${SKIFF_COORDINATOR_PROBE_ROUTES:-0}" = 1 ]; then SKIFF_MTU_SOURCE=default; fi
     CONTROLLER_IP=$(skiff_probe_field "$controller_net" ip)
-    if [ -z "$CONTROLLER_IP" ]; then
-        echo "ERROR: could not find the address of the controller node $controller_node (SKIFF_NETWORK=$SKIFF_NETWORK); nothing was started." >&2
-        exit 1
-    fi
     SKIFF_NET_DEV=$(skiff_probe_field "$controller_net" dev)
     SKIFF_NET_SPEED=$(skiff_probe_field "$controller_net" speed)
-    # The uplink MTU, when the user did not choose it: the smallest MTU of the nodes' routes to
-    # the controller. (The pod MTU follows from it in skiff_config_resolve, which runs below.)
-    if [ "$SKIFF_MTU_SOURCE" = default ]; then
-        for node in "${SKIFF_NODES[@]}"; do
-            probes+="$(skiff_launch_run "$node" 0 bash "$SKIFF_SCRIPT" network-probe "$CONTROLLER_IP" || true)"$'\n'
-        done
-        if mtu=$(skiff_probe_mtu "$num_nodes" "$probes"); then
-            SKIFF_UPLINK_MTU=$mtu
-            SKIFF_MTU_SOURCE="from the interfaces"
-        fi
+    if [ "$SKIFF_MTU_SOURCE" = default ] && mtu=$(skiff_probe_mtu "$count" "$probes"); then
+        SKIFF_UPLINK_MTU=$mtu
+        SKIFF_MTU_SOURCE="from the interfaces"
     fi
-
-    echo "Cluster Setup:"
-    echo "  Controller Node: $controller_node ($CONTROLLER_IP)"
-    echo "  Nodes: ${SKIFF_NODES[*]}"
-
-    # The job's own volume directory (see skiff_new_instance_id); a cluster gets a new one every time.
-    SKIFF_JOB_INSTANCE=$(skiff_new_instance_id)
-    skiff_config_validate "$num_nodes" "$CONTROLLER_IP" || exit 1
+    skiff_config_validate "$count" "$CONTROLLER_IP" || return 1
     skiff_config_export
-    export SKIFF_JOB_ID
+    export CONTROLLER_IP SKIFF_NET_DEV SKIFF_NET_SPEED SKIFF_MTU_SOURCE
     skiff_config_print
+    env -0 >&4
+}
 
-    # What every node needs (the host programs and their versions, user namespaces, a subordinate
-    # id range (a warning when there is none), the GPUs it gives the cluster, the fixed ports, a
-    # usable scratch directory of its own, the Skiff image on the shared home, and the registries
-    # (a warning when it reaches none)) is checked on the nodes themselves, all of them and all
-    # problems at once, before anything starts. `skiff.sh check` is the same check, which a user
-    # can run before starting a cluster.
-    echo "Checking the nodes..."
-    for ((i=0; i<num_nodes; i++)); do
-        role=node
-        [ "$i" -eq 0 ] && role=controller
-        if ! skiff_launch_run "${SKIFF_NODES[$i]}" 0 bash "$SKIFF_SCRIPT" check "$role"; then
-            problems=$((problems + 1))
-        fi
-    done
-    if [ "$problems" -gt 0 ]; then
-        echo "ERROR: $problems node(s) cannot run Skiff; nothing was started." >&2
-        echo "Some of what Skiff requires only an administrator can provide: the messages above say what, and why; send them to your administrator." >&2
-        exit 1
-    fi
-
-    # --- Single-cluster contract: one Skiff cluster per user ---
-    _skiff_one_cluster || exit 1
-    skiff_launch_checked
-
-    # Safe cleanup of old cluster credentials (only after verifying no active cluster)
-    echo "Preparing ~/.skiff for cluster startup..."
-    rm -rf "$SKIFF_STATE_DIR/kubeconfig" "$SKIFF_STATE_DIR/tls" "$SKIFF_STATE_DIR/.certs" "$SKIFF_STATE_DIR/overlay-secret" "$SKIFF_STATE_DIR/overlay-key" "$SKIFF_STATE_DIR"/slirp-*.sock
-
+skiff_coordinator_prepare_images() {
+    skiff_config_resolve
     # The images the bubbles run: the SIFs of the mode, each node its architecture's
     # (skiff_image_files), made from their archives when missing or older than the archive
     # (`skiff.sh download` makes them already; in development `make develop` uploads a new
-    # archive). Each node's check has said that its architecture's is there. What Apptainer
-    # unpacks and converts goes to the scratch directory.
+    # archive). Each bubble selects its own architecture and refuses a missing SIF.
+    # What Apptainer unpacks and converts goes to the scratch directory.
     echo "Preparing the image..."
-    skiff_image_files || exit 1
-    skiff_private_dirs || exit 1
-    skiff_overlay_secret || exit 1
+    skiff_timing_event supervisor image_prepare_started
+    skiff_image_files || return 1
+    skiff_prepare_scratch || return 1
+    skiff_private_dirs || return 1
+    SKIFF_OVERLAY_CREATED=1
+    skiff_overlay_secret || return 1
     mkdir -p "$SKIFF_IMAGES_DIR" "$SKIFF_APPTAINER_TMP"
     export APPTAINER_TMPDIR="$SKIFF_APPTAINER_TMP"
     local archive arch sif archives sifs=0
@@ -1954,13 +2077,9 @@ skiff_cluster() {
             arch=${archive%.tar}
             if [ "${SKIFF_DEV:-0}" != 1 ] && ! _skiff_archive_good "$archive" "${arch##*-}"; then
                 echo "ERROR: $archive is not the image this package names: run 'skiff.sh download'" >&2
-                exit 1
+                return 1
             fi
-            echo "Converting $archive to $sif..."
-            if ! apptainer build --force "$sif" "docker-archive://$archive"; then
-                echo "ERROR: Failed to convert $archive to $sif!" >&2
-                exit 1
-            fi
+            _skiff_convert_image "$archive" "$sif" || return 1
         fi
         if [ -f "$sif" ]; then
             echo "Image: $sif"
@@ -1969,75 +2088,24 @@ skiff_cluster() {
     done
     if [ "$sifs" -eq 0 ]; then
         echo "ERROR: Neither $SKIFF_IMAGE_TAR nor $SKIFF_IMAGE_SIF exists! Run 'skiff.sh download' (in development, 'make develop') first." >&2
-        exit 1
+        return 1
     fi
+    skiff_timing_event supervisor image_prepare_finished
 
-    SKIFF_BG_PIDS=()
-    SKIFF_BG_NODES=()
-    SKIFF_EXIT_CODE=0
-    trap _skiff_cluster_term TERM
-    trap _skiff_cluster_int INT
-    trap _skiff_cluster_cleanup EXIT
+}
 
-    # Start Controller Bubble
-    echo "Starting Controller on $controller_node..."
-    (
-        export SKIFF_ROLE="controller"
-        export SKIFF_DEV=${SKIFF_DEV:-0}
-        export CONTROLLER_IP
-        skiff_launch_bubble "$controller_node" 1
-    ) &
-    SKIFF_BG_PIDS+=($!)
-    SKIFF_BG_NODES+=("$controller_node")
-
-    # Wait for Controller initialization (kubeconfig & server-ca)
-    echo "Waiting for Controller initialization..."
-    # (The startup waits here and in the entrypoint are fixed too: they only bound a start that
-    # does not happen, and a start that needs longer is a node that is not working.)
-    max_wait=300
-    while [ ! -f "$SKIFF_STATE_DIR/kubeconfig" ] || [ ! -f "$SKIFF_STATE_DIR/tls/server-ca.crt" ]; do
-        kill -0 "${SKIFF_BG_PIDS[0]}" 2>/dev/null || _skiff_cluster_bubble_ended "${SKIFF_BG_PIDS[0]}"
-        if [ $wait_time -ge $max_wait ]; then
-            echo "ERROR: Controller failed to initialize within ${max_wait} seconds." >&2
-            exit 1
-        fi
-        sleep 1
-        wait_time=$((wait_time + 1))
-    done
-    echo "Controller ready after ${wait_time}s."
-
-    # Start Node (Worker) Bubbles
-    bubble_id=2
-    for ((i=1; i<num_nodes; i++)); do
-        node=${SKIFF_NODES[$i]}
-        echo "Starting Node on $node (Bubble ID $bubble_id)..."
-        (
-            export SKIFF_ROLE="node"
-            export SKIFF_DEV=${SKIFF_DEV:-0}
-            export CONTROLLER_IP
-            skiff_launch_bubble "$node" "$bubble_id"
-        ) &
-        SKIFF_BG_PIDS+=($!)
-        SKIFF_BG_NODES+=("$node")
-        bubble_id=$((bubble_id + 1))
-    done
-
-    # Active supervision of all the bubbles' processes
-    echo "Cluster nodes started. Supervising the bubbles..."
-    echo "Connect from the login node with:"
-    echo "  export KUBECONFIG=$SKIFF_STATE_DIR/kubeconfig"
-    if [ -d "$SKIFF_TOOLS_ROOT" ]; then
-        echo "  export PATH=$SKIFF_TOOLS_ROOT/\$(uname -m)/bin:\$PATH     # kubectl is the one taken out of the Skiff image for that host's architecture"
-    fi
-    echo "  kubectl get nodes"
-    while true; do
-        for pid in "${SKIFF_BG_PIDS[@]}"; do
-            if ! kill -0 "$pid" 2>/dev/null; then
-                _skiff_cluster_bubble_ended "$pid"
-            fi
-        done
-        sleep 2
-    done
+skiff_cluster() {
+    skiff_preflight_validate || return 1
+    skiff_startup_validate || return 1
+    [ "${#SKIFF_NODES[@]}" -gt 0 ] || { echo "The job has no nodes (skiff.slurm must be run via sbatch/srun)." >&2; mkdir -p "$SKIFF_JOB_RESULTS_DIR"; _skiff_record_job_exit 1; return 1; }
+    _skiff_one_cluster || return 1
+    skiff_private_dir "the state directory" "$SKIFF_STATE_DIR" || return 1
+    local coordinator generation
+    coordinator=$(skiff_coordinator_path "${SKIFF_COORDINATOR_VERSION:-}") || return 1
+    generation=$(skiff_new_instance_id) || return 1
+    skiff_config_export
+    export SKIFF_STARTUP_CONCURRENCY SKIFF_BOOTSTRAP_TIMEOUT SKIFF_JOB_ID SKIFF_MTU_SOURCE
+    exec "$coordinator" run "$SKIFF_SCRIPT" "${SKIFF_LAUNCH_MODE:-slurm}" "$generation" "${SKIFF_NODES[@]}"
 }
 
 # --- Skiff's own launcher: a cluster without Slurm ----------------------------------------
@@ -2047,7 +2115,7 @@ skiff_cluster() {
 # job's lifetime and its graceful stop (`skiff.sh stop`), and the one-cluster contract. Its state
 # is in $SKIFF_LAUNCHER_DIR:
 #   cluster      the running cluster's record (the job, the supervisor's host and PID, the nodes,
-#                the output file, the start; and once the nodes passed their checks, when), made
+#                the output file, the start; and once supervisor preparation finished, when), made
 #                with noclobber (of two starts, one wins) and removed by the supervisor when it ends
 #   JOB.lease    the supervisor's heartbeat: the time, written every SKIFF_LEASE_INTERVAL seconds
 #                while it lives, or `stop`. The bubbles read it (see skiff_bubble): `stop` ends
@@ -2055,7 +2123,8 @@ skiff_cluster() {
 #                seconds means a supervisor that is gone, which ends them too. It is written in
 #                place: on a shared home, opening a file revalidates it, while a renamed one can
 #                be read stale from the directory cache for a minute.
-# (The two intervals are settings only for the tests, which make them short.)
+# The coordinator and stale-record removal serialize changes with .launcher.lock
+# in the state directory. The two lease intervals are settings only for the tests.
 SKIFF_LAUNCHER_DIR="$SKIFF_STATE_DIR/launcher"
 : "${SKIFF_LEASE_INTERVAL:=5}"
 : "${SKIFF_LEASE_EXPIRY:=60}"
@@ -2070,29 +2139,34 @@ _skiff_without_slurm() {
 }
 
 # skiff_launcher_running: whether the launcher's cluster is running, by its record. Sets
-# SKIFF_RUNNING_JOB, _HOST, _PID, _NODES, _OUTPUT, _STARTED and _CHECKED from the record. Returns 0 when it
+# SKIFF_RUNNING_JOB, _HOST, _PID, _NODES, _OUTPUT, _STARTED and _PREPARED from the record. Returns 0 when it
 # runs, 1 when there is no record, 2 when there is one but its supervisor is gone: on its own
 # host, its PID is not a running `skiff.sh run`; elsewhere, its lease is older than
 # SKIFF_LEASE_EXPIRY seconds by this host's clock (generous for the clocks a site keeps in time).
 skiff_launcher_running() {
-    local record="$SKIFF_LAUNCHER_DIR/cluster" key value lease stamp cmdline
-    SKIFF_RUNNING_JOB="" SKIFF_RUNNING_HOST="" SKIFF_RUNNING_PID="" SKIFF_RUNNING_NODES="" SKIFF_RUNNING_OUTPUT="" SKIFF_RUNNING_STARTED="" SKIFF_RUNNING_CHECKED=""
+    local record="$SKIFF_LAUNCHER_DIR/cluster" key value lease stamp cmdline generation=""
+    SKIFF_RUNNING_INSTANCE="" SKIFF_RUNNING_JOB="" SKIFF_RUNNING_HOST="" SKIFF_RUNNING_PID="" SKIFF_RUNNING_NODES="" SKIFF_RUNNING_OUTPUT="" SKIFF_RUNNING_STARTED="" SKIFF_RUNNING_PREPARED=""
     [ -f "$record" ] || return 1
     while IFS='=' read -r key value; do
         case "$key" in
+            generation) generation=$value; SKIFF_RUNNING_INSTANCE=$value ;;
             job) SKIFF_RUNNING_JOB=$value ;;
             host) SKIFF_RUNNING_HOST=$value ;;
             pid) SKIFF_RUNNING_PID=$value ;;
             nodes) SKIFF_RUNNING_NODES=$value ;;
             output) SKIFF_RUNNING_OUTPUT=$value ;;
             started) SKIFF_RUNNING_STARTED=$value ;;
-            checked) SKIFF_RUNNING_CHECKED=$value ;;
+            prepared|checked) SKIFF_RUNNING_PREPARED=$value ;;
         esac
     done < "$record"
+    if ! [[ "$SKIFF_RUNNING_JOB" =~ ^[0-9]+$ && "$SKIFF_RUNNING_PID" =~ ^[1-9][0-9]*$ && "$generation" =~ ^${SKIFF_RUNNING_JOB}-[0-9a-f]{8}$ && "$SKIFF_RUNNING_HOST" =~ ^[A-Za-z0-9_][A-Za-z0-9_.:-]*$ ]] || [ -L "$SKIFF_LAUNCHER_DIR" ]; then
+        echo "ERROR: invalid launcher record; verify its owner and cleanup before recovery" >&2
+        return 3
+    fi
     if [ "$SKIFF_RUNNING_HOST" = "$(hostname)" ]; then
         [[ "$SKIFF_RUNNING_PID" =~ ^[0-9]+$ ]] || return 2
         cmdline=$({ tr '\0' ' ' < "/proc/$SKIFF_RUNNING_PID/cmdline"; } 2>/dev/null || true)
-        [[ "$cmdline" == *skiff* && "$cmdline" == *" run"* ]] || return 2
+        [[ -n "$generation" && "$cmdline" == *skiff-coordinator* && "$cmdline" == *" run "* && "$cmdline" == *" $generation "* ]] || return 2
         return 0
     fi
     lease=$(cat "$SKIFF_LAUNCHER_DIR/$SKIFF_RUNNING_JOB.lease" 2>/dev/null || true)
@@ -2104,19 +2178,24 @@ skiff_launcher_running() {
 }
 
 # _skiff_launcher_forget: remove the record (and lease) of a cluster whose supervisor is gone.
-_skiff_launcher_forget() {
+_skiff_launcher_forget() (
+    local generation="$SKIFF_RUNNING_INSTANCE" lock_fd status=0
+    umask 077
+    if [ -L "$SKIFF_STATE_DIR/.launcher.lock" ] ||
+       ! exec {lock_fd}<>"$SKIFF_STATE_DIR/.launcher.lock" ||
+       ! flock -x -w 5 "$lock_fd"; then
+        echo "ERROR: could not lock the launcher record" >&2
+        return 1
+    fi
+    skiff_launcher_running || status=$?
+    if [ "$status" -eq 1 ]; then return 0; fi
+    if [ "$status" -ne 2 ] || [ "$SKIFF_RUNNING_INSTANCE" != "$generation" ]; then
+        echo "ERROR: launcher record changed while checking generation $generation" >&2
+        return 1
+    fi
+    rm -f -- "$SKIFF_LAUNCHER_DIR/$SKIFF_RUNNING_JOB.lease" "$SKIFF_LAUNCHER_DIR/cluster" || return 1
     echo "The supervisor of job $SKIFF_RUNNING_JOB (PID $SKIFF_RUNNING_PID on $SKIFF_RUNNING_HOST) is gone; its record is removed (its bubbles stop by themselves within ${SKIFF_LEASE_EXPIRY} s of its last heartbeat)." >&2
-    rm -f "$SKIFF_LAUNCHER_DIR/cluster" "$SKIFF_LAUNCHER_DIR/$SKIFF_RUNNING_JOB.lease"
-}
-
-# _skiff_lease_renew SUPERVISOR: the heartbeat, in the background, for as long as the supervisor
-# lives (a supervisor that is killed leaves no loop renewing its lease).
-_skiff_lease_renew() {
-    while kill -0 "$1" 2>/dev/null; do
-        date +%s > "$SKIFF_LEASE" 2>/dev/null || true
-        sleep "$SKIFF_LEASE_INTERVAL"
-    done
-}
+)
 
 # _skiff_logout_warning: on a shared host the site may stop a user's processes when they log out
 # (systemd-logind's KillUserProcesses), the cluster's supervisor with them: setsid does not take a
@@ -2162,8 +2241,8 @@ _skiff_ssh() {
 # but backslashes, which the user's login shell takes, whichever it is.)
 _skiff_ssh_bubble_script() {
     local base="$SKIFF_LAUNCHER_DIR/$SKIFF_JOB_ID.bubble$1"
-    printf 'setsid bash %q bubble %s > %q 2>&1 < /dev/null & b=$!; echo $b > %q; tail -n +1 -f --pid=$b %q 2>/dev/null & s=0; wait $b || s=$?; sleep 1; exit $s' \
-        "$SKIFF_SCRIPT" "$1" "$base.out" "$base.pid" "$base.out"
+    printf 'SKIFF_BUBBLE_OWNER=%q SKIFF_BUBBLE_WRAPPER=%q setsid bash %q bubble %s > %q 2>&1 < /dev/null & b=$!; echo $b > %q; tail -n +1 -f --pid=$b %q 2>/dev/null & s=0; wait $b || s=$?; sleep 1; exit $s' \
+        "$SKIFF_JOB_INSTANCE:$1" "$SKIFF_JOB_INSTANCE:$1" "$SKIFF_SCRIPT" "$1" "$base.out" "$base.pid" "$base.out"
 }
 
 # skiff_run [HOST...]: the command `skiff.sh run`: the job's supervisor, in the foreground (what
@@ -2171,6 +2250,8 @@ _skiff_ssh_bubble_script() {
 # this machine, or with hosts on those (the first is the controller), over ssh.
 skiff_run() {
     local status=0 record host out
+    skiff_preflight_validate || return 1
+    export SKIFF_PREFLIGHT
     _skiff_without_slurm
     SKIFF_JOB_ID=${SKIFF_JOB_ID:-$(date +%s)}
     if ! [[ "$SKIFF_JOB_ID" =~ ^[0-9]+$ ]]; then
@@ -2193,93 +2274,30 @@ skiff_run() {
     else
         SKIFF_NODES=("$(hostname)")
     fi
-    mkdir -p "$SKIFF_LAUNCHER_DIR"
-    skiff_launcher_running || status=$?
-    if [ "$status" -eq 0 ]; then
-        echo "ERROR: Another Skiff cluster is already running (job $SKIFF_RUNNING_JOB, started with skiff.sh start on $SKIFF_RUNNING_HOST). Stop it with 'skiff.sh stop' first." >&2
-        return 1
-    elif [ "$status" -eq 2 ]; then
-        _skiff_launcher_forget
-    fi
-    SKIFF_LEASE="$SKIFF_LAUNCHER_DIR/$SKIFF_JOB_ID.lease"
-    export SKIFF_LEASE SKIFF_LEASE_EXPIRY
-    date +%s > "$SKIFF_LEASE"
-    record=$(printf 'job=%s\nhost=%s\npid=%s\nnodes=%s\noutput=%s\nstarted=%s\n' "$SKIFF_JOB_ID" "$(hostname)" "$$" "${SKIFF_NODES[*]}" \
-        "$(readlink -f "/proc/$$/fd/1" 2>/dev/null || true)" "$(date +%Y-%m-%dT%H:%M:%S%z)")
-    if ! (set -C; printf '%s\n' "$record" > "$SKIFF_LAUNCHER_DIR/cluster") 2>/dev/null; then
-        echo "ERROR: Another Skiff cluster was started at the same time; this one stops." >&2
-        rm -f "$SKIFF_LEASE"
-        return 1
-    fi
-    _skiff_lease_renew "$$" &
-    SKIFF_LEASE_RENEWER=$!
-
-    if [ "$#" -gt 0 ]; then
-        skiff_launch_run() {
-            local node="$1" seconds="$2"
-            shift 2
-            if [ "$seconds" -gt 0 ]; then
-                # (_skiff_ssh is a function: timeout runs this script's own copy of it)
-                timeout --signal=KILL "${seconds}s" bash -c 'source "$1"; shift; _skiff_ssh "$@"' _ "$SKIFF_SCRIPT" "$node" "$@"
-            else
-                _skiff_ssh "$node" "$@"
-            fi
-        }
-        skiff_launch_bubble() {
-            _skiff_ssh "$1" bash -c "$(_skiff_ssh_bubble_script "$2")"
-            exit
-        }
-    else
-        skiff_launch_run() {
-            local seconds="$2"
-            shift 2
-            if [ "$seconds" -gt 0 ]; then timeout --signal=KILL "${seconds}s" "$@"; else "$@"; fi
-        }
-        # The bubble is a process group of its own (setsid), so that what its script started dies
-        # with it if it has to be killed.
-        skiff_launch_bubble() {
-            exec setsid bash "$SKIFF_SCRIPT" bubble "$2"
-        }
-    fi
-    skiff_launch_checked() {
-        printf 'checked=%s\n' "$(date +%Y-%m-%dT%H:%M:%S%z)" >> "$SKIFF_LAUNCHER_DIR/cluster"
-    }
-    skiff_launch_stop() {
-        kill "$SKIFF_LEASE_RENEWER" 2>/dev/null || true
-        wait "$SKIFF_LEASE_RENEWER" 2>/dev/null || true
-        printf 'stop %s\n' "$(date +%s)" > "$SKIFF_LEASE"
-    }
-    skiff_launch_end() {
-        kill "$SKIFF_LEASE_RENEWER" 2>/dev/null || true
-        if skiff_launcher_running && [ "$SKIFF_RUNNING_JOB" = "$SKIFF_JOB_ID" ]; then
-            rm -f "$SKIFF_LAUNCHER_DIR/cluster"
-        fi
-        rm -f "$SKIFF_LEASE" "${SKIFF_LAUNCHER_DIR:?}/${SKIFF_JOB_ID:?}".bubble*.pid
-        # The bubbles' output files (with hosts) go with the job, unless the clean-up keeps them.
-        if [ -n "${SKIFF_KEEP_BUBBLE_OUTPUT:-}" ] && compgen -G "$SKIFF_LAUNCHER_DIR/$SKIFF_JOB_ID.bubble*.out" > /dev/null; then
-            echo "The bubbles' own output is kept in $SKIFF_LAUNCHER_DIR/$SKIFF_JOB_ID.bubble*.out (remove it when done)"
-        else
-            rm -f "${SKIFF_LAUNCHER_DIR:?}/${SKIFF_JOB_ID:?}".bubble*.out
-        fi
-    }
-    echo "Skiff cluster job $SKIFF_JOB_ID on ${SKIFF_NODES[*]} (supervisor PID $$ on $(hostname))"
+    SKIFF_LAUNCH_MODE=local
+    [ "$#" -eq 0 ] || SKIFF_LAUNCH_MODE=ssh
+    export SKIFF_LAUNCH_MODE
     skiff_cluster
 }
 
 # skiff_start [HOST...]: the command `skiff.sh start`: a cluster on this machine (or on the hosts),
 # in the background. It
-# says the job and where its output goes once the nodes have passed their checks (what a node
-# lacks is said at once, not found in the output later), or that the job ended; it does not wait
+# says the job and where its output goes once supervisor preparation is complete
+# (including full diagnostics when requested), or that the job ended; it does not wait
 # for the cluster to be ready.
 skiff_start() {
     local status=0 id output pid i
+    skiff_preflight_validate || return 1
+    export SKIFF_PREFLIGHT
     _skiff_without_slurm
     skiff_launcher_running || status=$?
     if [ "$status" -eq 0 ]; then
         echo "A Skiff cluster is already running: job $SKIFF_RUNNING_JOB, on $SKIFF_RUNNING_HOST since $SKIFF_RUNNING_STARTED (output: $SKIFF_RUNNING_OUTPUT). Stop it first: bash skiff.sh stop" >&2
         return 1
     elif [ "$status" -eq 2 ]; then
-        _skiff_launcher_forget
+        _skiff_launcher_forget || return 1
+    elif [ "$status" -eq 3 ];then
+        return 1
     fi
     _skiff_logout_warning
     id=$(date +%s)
@@ -2291,9 +2309,9 @@ skiff_start() {
     SKIFF_JOB_ID=$id setsid bash "$SKIFF_SCRIPT" run "$@" > "$output" 2>&1 < /dev/null &
     pid=$!
     for i in $(seq 1 3000); do
-        if skiff_launcher_running && [ "$SKIFF_RUNNING_JOB" = "$id" ] && { [ -n "$SKIFF_RUNNING_CHECKED" ] || [ "$i" -eq 3000 ]; }; then
+        if skiff_launcher_running && [ "$SKIFF_RUNNING_JOB" = "$id" ] && { [ -n "$SKIFF_RUNNING_PREPARED" ] || [ "$i" -eq 3000 ]; }; then
             echo "Started Skiff cluster job $id on $SKIFF_RUNNING_NODES (supervisor PID $SKIFF_RUNNING_PID on $SKIFF_RUNNING_HOST)."
-            [ -n "$SKIFF_RUNNING_CHECKED" ] || echo "It is still checking its nodes after 300 s: follow its output."
+            [ -n "$SKIFF_RUNNING_PREPARED" ] || echo "It is still preparing its nodes after 300 s: follow its output."
             echo "Its output: $output"
             echo "When it is ready (the output says so), connect with:"
             echo "  export KUBECONFIG=$SKIFF_STATE_DIR/kubeconfig"
@@ -2316,17 +2334,90 @@ skiff_start() {
     return 1
 }
 
+_skiff_cleanup_unconfirmed() {
+    echo "ERROR: cleanup${1:+ of job $1} is unconfirmed; inspect its output and retained startup-owner before recovery" >&2
+    return 1
+}
+
+_skiff_retained_generation() {
+    local owner="$SKIFF_STATE_DIR/startup-owner" instance
+    [[ ! -L "$owner" && -f "$owner/instance" && ! -L "$owner/instance" ]] &&
+        IFS= read -r instance 2>/dev/null < "$owner/instance" &&
+        [[ "$instance" =~ ^[0-9]+-[0-9a-f]{8}$ ]] || return 1
+    printf '%s\n' "$instance"
+}
+
+_skiff_recover_cleanup() {
+    local coordinator
+    coordinator=$(skiff_coordinator_path "${SKIFF_COORDINATOR_VERSION:-}") || return 1
+    "$coordinator" recover-cleanup "$1" || return 1
+    echo "Cluster cleanup confirmed for job ${1%%-*}."
+}
+
+# Check a retained claim before accepting a terminal result for the stopped job.
+_skiff_cleanup_result() {
+    local status instance extra
+    if [ "$(_skiff_retained_generation)" = "$2" ]; then
+        _skiff_recover_cleanup "$2" && return 0
+        if [ "$(_skiff_retained_generation)" = "$2" ]; then
+            _skiff_cleanup_unconfirmed "$1"
+            return 1
+        fi
+    fi
+    if IFS=' ' read -r status instance extra 2>/dev/null < "$SKIFF_JOB_RESULTS_DIR/$1.cleanup" &&
+       [ "$status" = confirmed ] && [ "$instance" = "$2" ] && [ -z "$extra" ];then
+        return 0
+    fi
+    _skiff_cleanup_unconfirmed "$1"
+}
+
+_skiff_report_pod_drain() {
+    local status instance nodes
+    if IFS=' ' read -r status instance nodes 2>/dev/null < "$SKIFF_JOB_RESULTS_DIR/$1.drain" &&
+       [ "$instance" = "$2" ]; then
+        if [ "$status" = confirmed ] && [ -z "$nodes" ]; then
+            return 0
+        fi
+        if [ "$status" = unconfirmed ] && [ -n "$nodes" ]; then
+            echo "WARNING: pod drain is unconfirmed for job $1 on: $nodes" >&2
+            return 0
+        fi
+    fi
+    echo "WARNING: pod drain is unconfirmed for job $1" >&2
+}
+
 # skiff_stop: the command `skiff.sh stop`: the running cluster is told to end (TERM to its
 # supervisor, which has the bubbles stop their pods first, as `scancel --batch --signal=TERM` does
 # for a Slurm job); it waits until the cluster is gone.
 skiff_stop() {
-    local status=0 i job output
+    local status=0 i job output instance owner="$SKIFF_STATE_DIR/startup-owner"
     skiff_launcher_running || status=$?
     case "$status" in
-        1) echo "No Skiff cluster of skiff.sh start is running (a Slurm job is stopped with scancel)."; return 0 ;;
-        2) _skiff_launcher_forget; return 0 ;;
+        1)
+            # The supervisor may have removed its launcher record while leaving
+            # the ownership claim for recovery.
+            if [[ -e "$owner" || -L "$owner" ]]; then
+                if instance=$(_skiff_retained_generation); then
+                    job=${instance%%-*}
+                    _skiff_cleanup_result "$job" "$instance" || return 1
+                    _skiff_report_pod_drain "$job" "$instance"
+                    return 0
+                fi
+                _skiff_cleanup_unconfirmed
+                return $?
+            fi
+            echo "No Skiff cluster of skiff.sh start is running (a Slurm job is stopped with scancel)."
+            return 0 ;;
+        2)
+            instance=$SKIFF_RUNNING_INSTANCE; job=$SKIFF_RUNNING_JOB
+            _skiff_launcher_forget || return 1
+            _skiff_cleanup_result "$job" "$instance" || return 1
+            _skiff_report_pod_drain "$job" "$instance"
+            return 0 ;;
+        3) return 1 ;;
     esac
     job=$SKIFF_RUNNING_JOB
+    instance=$SKIFF_RUNNING_INSTANCE
     output=$SKIFF_RUNNING_OUTPUT
     echo "Stopping Skiff cluster job $job (its pods first)..."
     if [ "$SKIFF_RUNNING_HOST" = "$(hostname)" ]; then
@@ -2338,6 +2429,8 @@ skiff_stop() {
         status=0
         skiff_launcher_running || status=$?
         if [ "$status" -ne 0 ] || [ "$SKIFF_RUNNING_JOB" != "$job" ]; then
+            _skiff_cleanup_result "$job" "$instance" || return 1
+            _skiff_report_pod_drain "$job" "$instance"
             echo "Stopped${output:+. Its output: $output}"
             return 0
         fi
@@ -2362,8 +2455,29 @@ skiff_status() {
             ;;
         1) echo "No Skiff cluster of skiff.sh start is running." ;;
         2) echo "Skiff cluster job $SKIFF_RUNNING_JOB: its supervisor (PID $SKIFF_RUNNING_PID on $SKIFF_RUNNING_HOST) is gone; 'skiff.sh stop' removes its record." ;;
+        3) echo "Launcher state cannot be trusted; inspect the record before recovery." ;;
     esac
     return "$status"
+}
+
+# Resolve only this supervisor host's extracted binary, never another architecture
+# or an unrelated PATH executable. Integration will call this before Go startup.
+# EXPECTED_VERSION is explicit for development builds; releases use VERSION.
+skiff_coordinator_path() {
+    local expected="${1:-}" binary="$SKIFF_TOOLS_DIR/bin/skiff-coordinator"
+    if [ -z "$expected" ]; then
+        if [ "${SKIFF_DEV:-0}" = 1 ];then
+            expected=$(cat "$SKIFF_TOOLS_DIR/.coordinator-version" 2>/dev/null) || { echo "No coordinator build identity: extract the matching development image with skiff.sh tools" >&2;return 1; }
+        else
+            expected=$(sed -n 1p "$SKIFF_SCRIPT_DIR/../VERSION" | tr -d '[:space:]') || return 1
+        fi
+    fi
+    if [ ! -x "$binary" ]; then
+        echo "skiff-coordinator missing for supervisor architecture $SKIFF_MACHINE: extract the matching image with skiff.sh tools" >&2
+        return 1
+    fi
+    "$binary" compatible "$expected" 1 "$(_skiff_arch)" >&2 || return 1
+    printf '%s\n' "$binary"
 }
 
 # skiff_tools [ARCHIVE]: the command `skiff.sh tools`. Takes the programs Skiff needs on a
@@ -2441,6 +2555,9 @@ skiff_tools() {
     printf '  %-12s %s\n' apptainer "$("$SKIFF_TOOLS_DIR/bin/apptainer" --version 2>&1 | sed -n 1p)"
     printf '  %-12s %s\n' slirp4netns "$("$SKIFF_TOOLS_DIR/bin/slirp4netns" --version 2>&1 | sed -n 1p)"
     printf '  %-12s %s\n' socat "$("$SKIFF_TOOLS_DIR/bin/socat" -V 2>&1 | sed -n 2p)"
+    if [ -x "$SKIFF_TOOLS_DIR/bin/skiff-coordinator" ]; then
+        "$SKIFF_TOOLS_DIR/bin/skiff-coordinator" version || return 1
+    fi
     printf '  %-12s %s\n' kubectl "$("$SKIFF_TOOLS_DIR/bin/kubectl" version --client 2>&1 | sed -n 1p)"
 }
 
@@ -2820,20 +2937,24 @@ skiff_download() {
     return "$status"
 }
 
-# _skiff_convert_image: SKIFF_IMAGE_TAR to SKIFF_IMAGE_SIF when the SIF is missing or older,
-# written aside and renamed. Apptainer builds the image of another architecture than its own.
-_skiff_convert_image() {
-    if [ -f "$SKIFF_IMAGE_SIF" ] && ! [ "$SKIFF_IMAGE_TAR" -nt "$SKIFF_IMAGE_SIF" ]; then
+# _skiff_convert_image [ARCHIVE SIF]: build beside the final path and publish
+# atomically. An interrupted conversion leaves the existing SIF usable.
+_skiff_convert_image() (
+    local archive=${1:-$SKIFF_IMAGE_TAR} sif=${2:-$SKIFF_IMAGE_SIF} temporary
+    if [ -f "$sif" ] && ! [ "$archive" -nt "$sif" ]; then
         return 0
     fi
-    echo "Converting it to $SKIFF_IMAGE_SIF..."
-    if ! apptainer build --force --disable-cache "$SKIFF_IMAGE_SIF.tmp-$$" "docker-archive://$SKIFF_IMAGE_TAR"; then
-        rm -f "$SKIFF_IMAGE_SIF.tmp-$$"
-        echo "skiff.sh download: $SKIFF_IMAGE_TAR could not be converted" >&2
+    temporary="$sif.tmp-$BASHPID"
+    trap 'rm -f -- "$temporary"' EXIT
+    trap 'exit 143' TERM
+    trap 'exit 130' INT
+    echo "Converting $archive to $sif..."
+    if ! apptainer build --force --disable-cache "$temporary" "docker-archive://$archive"; then
+        echo "ERROR: $archive could not be converted to $sif" >&2
         return 1
     fi
-    mv -f "$SKIFF_IMAGE_SIF.tmp-$$" "$SKIFF_IMAGE_SIF"
-}
+    mv -fT -- "$temporary" "$sif"
+)
 
 skiff_main() {
     set -euo pipefail

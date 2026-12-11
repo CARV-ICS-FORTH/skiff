@@ -33,7 +33,7 @@ jobs:
       - name: Install system packages
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends shellcheck libibverbs-dev
+          sudo apt-get install -y --no-install-recommends shellcheck libibverbs-dev socat
 
       - name: Run go vet
         run: make vet
@@ -50,7 +50,7 @@ jobs:
       - name: Cross-compile check (linux/amd64, linux/arm64)
         run: |
           for arch in amd64 arm64; do
-            for module in skifflet plaid; do
+            for module in skifflet plaid coordinator; do
               (cd "$module" && CGO_ENABLED=0 GOOS=linux GOARCH="$arch" go build ./...)
             done
           done

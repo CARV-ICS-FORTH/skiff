@@ -1,6 +1,7 @@
 # Binaries
 skifflet/bin/
 plaid/bin/
+coordinator/bin/
 *.test
 *.out
 

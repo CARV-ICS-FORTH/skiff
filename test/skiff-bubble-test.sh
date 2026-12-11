@@ -26,6 +26,7 @@ mkdir -p "$test_dir/bin" "$test_dir/home/.skiff/images"
 
 cat > "$test_dir/bin/apptainer" <<'STUB'
 #!/usr/bin/env bash
+echo "$*" >> "$FAKE_DIR/apptainer-calls"
 case "$*" in
     --version) echo "apptainer version 1.5.4" ;;
     buildcfg*) echo "LIBEXECDIR=$FAKE_DIR/libexec" ;;   # a setuid installation: no newuidmap is needed
@@ -53,7 +54,7 @@ case "$*" in
         # The instance is one of many on the node (the user's others: 400 rows after it, more
         # than a pipe holds, so a reader that stops at the first match makes this die of
         # SIGPIPE); its PID is a real process the test controls.
-        [ -e "$FAKE_DIR/instance-gone" ] && exit 0
+        if [ -e "$FAKE_DIR/instance-gone" ]; then printf 'INSTANCE NAME PID IP IMAGE\n'; exit 0; fi
         if [ -e "$FAKE_DIR/list-flap" ]; then rm -f "$FAKE_DIR/list-flap"; exit 0; fi
         if [ -e "$FAKE_DIR/list-fails" ]; then echo "FATAL: cannot read the instance directory" >&2; exit 1; fi
         printf 'INSTANCE NAME PID IP IMAGE\nbubble1 %s /x/skiff.sif\n' "$(cat "$FAKE_DIR/inst-pid")"
@@ -64,7 +65,15 @@ case "$*" in
         if [ -e "$FAKE_DIR/entrypoint-flap" ]; then rm -f "$FAKE_DIR/entrypoint-flap"; exit 1; fi
         [ -e "$FAKE_DIR/exec-fails" ] && exit 255
         exit 0 ;;
-    "instance stop"*) echo stop >> "$FAKE_DIR/instance-stop"; printf 'Usage:\n  apptainer [global options...] instance stop [stop options...] [instance]\n' ;;
+    "instance stop"*)
+        echo stop >> "$FAKE_DIR/instance-stop"
+        kill "$(cat "$FAKE_DIR/inst-pid")" 2>/dev/null || true
+        touch "$FAKE_DIR/instance-gone"
+        if [ "${FAKE_DUPLICATE_TERM:-0}" = 1 ]; then
+            kill -TERM "$(cat "$FAKE_DIR/bubble-owner")"
+            kill -TERM "$(cat "$FAKE_DIR/bubble-owner")"
+        fi
+        printf 'Usage:\n  apptainer [global options...] instance stop [stop options...] [instance]\n' ;;
 esac
 exit 0
 STUB
@@ -107,7 +116,7 @@ chmod +x "$test_dir/bin/"*
 # The scratch directory is a setting (its default is the user's own, /tmp/.skiff.<uid>): here it is
 # somewhere else, to see that everything follows it.
 export PATH="$test_dir/bin:$PATH" HOME="$test_dir/home" SKIFF_DEV=1 CONTROLLER_IP=192.0.2.10 SKIFF_TMP_DIR="$test_dir/scratch"
-export SKIFF_SLIRP_API_TIMEOUT=4
+export SKIFF_SLIRP_API_TIMEOUT=4 SKIFF_PREFLIGHT=off
 # shellcheck source=../scripts/skiff.sh
 source "$repo_dir/scripts/skiff.sh"
 skiff_config_validate >/dev/null
@@ -128,8 +137,11 @@ run_bubble() {
     disown
     export FAKE_SLIRP_DIR="$FAKE_DIR"
     LOG="$test_dir/bubble.log"
-    env SKIFF_ROLE="$role" "$@" bash "$repo_dir/scripts/skiff.sh" bubble 1 > "$LOG" 2>&1 &
+    local instance=()
+    [ "$role" != node ] || instance=(SKIFF_JOB_INSTANCE=0-1234abcd)
+    env SKIFF_ROLE="$role" "${instance[@]+"${instance[@]}"}" "$@" bash "$repo_dir/scripts/skiff.sh" bubble 1 > "$LOG" 2>&1 &
     BUBBLE_PID=$!
+    echo "$BUBBLE_PID" > "$FAKE_DIR/bubble-owner"
     local i
     for i in $(seq 1 60); do
         grep -q 'started successfully' "$LOG" && return 0
@@ -167,6 +179,7 @@ released() {
 # relays; the overlay's UDP port is not forwarded at all (its socket is the host's).
 run_bubble controller
 grep -q 'started successfully' "$LOG" || fail "the controller bubble did not start"
+if grep -Eq '^(--version|buildcfg)' "$FAKE_DIR/apptainer-calls"; then fail "default bubble ran environment diagnostics"; fi
 expected="tcp 127.0.0.1 10250 $guest 10250
 tcp 127.0.0.1 6443 $guest 6443"
 [ "$(requests)" = "$expected" ] || { requests >&2; fail "slirp4netns listeners differ from the expected ones (no UDP overlay forward)"; }
@@ -204,7 +217,8 @@ grep -q -- "--env SKIFF_OVERLAY_HANDOFF=$SKIFF_TMP_DIR/overlay.sock" "$FAKE_DIR/
 grep -q -- "$HOME/.skiff/images/skiff.sif /usr/local/bin/plaidctl socket-factory --listen $SKIFF_TMP_DIR/direct.sock" "$FAKE_DIR/factory-args" \
     || { cat "$FAKE_DIR/factory-args" >&2; fail "unexpected socket factory command line"; }
 grep -q -- "--env PLAID_DIRECT_SOCKET=$SKIFF_TMP_DIR/direct.sock" "$FAKE_DIR/instance-run" || fail "the bubble was not told the socket factory's socket"
-grep -q -- "--env PLAID_DIRECT_KEY_FILE=/var/lib/skiff/kubeconfig " "$FAKE_DIR/instance-run" || fail "the bubble was not told the file the direct path's key comes from"
+bubble_instance=$(sed -n 's/.*--env SKIFF_JOB_INSTANCE=\([^ ]*\) .*/\1/p' "$FAKE_DIR/instance-run")
+grep -qF -- "--env PLAID_DIRECT_KEY_FILE=/var/lib/skiff/bootstrap/$bubble_instance/kubeconfig " "$FAKE_DIR/instance-run" || fail "the direct path's key does not use this bootstrap generation"
 grep -q -- "--env PLAID_DIRECT_ACK_TIMEOUT=1s " "$FAKE_DIR/instance-run" || fail "the bubble was not told how long to wait for the direct path's ack"
 grep -q -- "--env PLAID_DIRECT_PORT_BASE=20000 " "$FAKE_DIR/instance-run" || fail "the bubble was not told where the direct path's host ports start"
 grep -q -- "--bind $SKIFF_TMP_DIR:$SKIFF_TMP_DIR " "$FAKE_DIR/instance-run" || fail "the bubble was not given the scratch directory at the same path"
@@ -231,8 +245,11 @@ kill -TERM "$BUBBLE_PID"; wait_exit; released
 run_bubble controller FAKE_HELPER=ok SLURM_JOB_ID=5 SLURM_MEM_PER_NODE=0
 [ "$(node_memory)" = 1500 ] || fail "--mem=0: the bubble was told '$(node_memory)', want 1500"
 kill -TERM "$BUBBLE_PID"; wait_exit; released
-run_bubble controller FAKE_HELPER=ok SLURM_JOB_ID=5 SLURM_MEM_PER_NODE=4096
+run_bubble controller FAKE_HELPER=ok SLURM_JOB_ID=5 SLURM_MEM_PER_NODE=4096 SLURM_CPUS_ON_NODE=8 SLURM_STEP_GPUS=1,3
 [ "$(node_memory)" = 4096 ] || fail "a job's own amount was replaced: '$(node_memory)'"
+grep -q -- '--env SKIFF_NODE_CPUS=8 ' "$FAKE_DIR/instance-run" || fail "default startup lost CPU grant"
+grep -q -- '--env SKIFF_NODE_GPUS=1,3 ' "$FAKE_DIR/instance-run" || fail "default startup lost GPU grant"
+grep -q -- '--nv ' "$FAKE_DIR/instance-run" || fail "default startup did not enable the GPU driver bind"
 kill -TERM "$BUBBLE_PID"; wait_exit; released
 
 # SKIFF_RDMA=off turns plaidd's RDMA transport off. (/dev/infiniband is not bound into the
@@ -393,5 +410,11 @@ wait_exit
 [ "$EXIT_RC" -eq 1 ] || fail "an unusable scratch directory: exit $EXIT_RC, expected 1"
 grep -q "SKIFF_TMP_DIR ($test_dir/a-file/scratch) cannot be created or written" "$LOG" || fail "no reason given for the scratch directory"
 [ ! -e "$FAKE_DIR/pid" ] && [ ! -e "$FAKE_DIR/helper-args" ] && [ ! -e "$FAKE_DIR/instance-run" ] || { ls -la "$FAKE_DIR" >&2; fail "something was started before the scratch directory was checked"; }
+
+# Repeated termination while instance stop runs must not abort owner cleanup.
+run_bubble controller FAKE_HELPER=ok FAKE_DUPLICATE_TERM=1 SKIFF_JOB_INSTANCE=4712-deadbeef SKIFF_LAUNCH_NODE=duplicate-host
+kill -TERM "$BUBBLE_PID"; wait_exit; released
+[ "$EXIT_RC" = 143 ] || fail "duplicate TERM changed requested shutdown status"
+SKIFF_JOB_INSTANCE=4712-deadbeef skiff_cleanup_confirmed "$HOME/.skiff/bootstrap/4712-deadbeef" 1 duplicate-host || fail "duplicate TERM interrupted cleanup acknowledgement"
 
 echo "skiff-bubble-test: ok"
