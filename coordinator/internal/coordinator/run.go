@@ -356,7 +356,9 @@ func (r *runtime) execute(ctx context.Context, a lifecycle.Action, b launcher.Bu
 			}
 		}
 	case lifecycle.RemoveGeneration:
-		if r.stopRequested && len(r.live) != 0 {
+		// Slurm can stop a bubble before the supervisor receives a signal.
+		// Record drain from the receipts while they still exist.
+		if len(r.live) != 0 {
 			r.recordPodDrain()
 		}
 		e := r.store.RemoveLegacy()
