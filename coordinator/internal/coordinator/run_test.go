@@ -161,8 +161,8 @@ func verifyRelayStop(t *testing.T, root, scenario string, client, peer net.Conn)
 func TestPublicRunGracefulStopAndFailure(t *testing.T) {
 	t.Setenv("SKIFF_IMAGE_PREPARE_TIMEOUT", "")
 	for _, mode := range []string{"local", "ssh", "slurm"} {
-		for _, scenario := range []string{"term", "int", "failure", "timeout", "full", "full-cancel", "no-ack", "sweep-confirmed", "sweep-survivor", "sweep-unavailable", "drain-unconfirmed", "expired-step", "relay-stop", "relay-survivor", "runtime", "runtime-lease-fault", "runtime-gate-cancel", "runtime-gate-release"} {
-			if scenario == "expired-step" && mode != "slurm" {
+		for _, scenario := range []string{"term", "int", "failure", "timeout", "full", "full-cancel", "no-ack", "sweep-confirmed", "sweep-survivor", "sweep-unavailable", "drain-unconfirmed", "expired-step", "bubble-exit-drained", "bubble-exit-missing-drain", "relay-stop", "relay-survivor", "runtime", "runtime-lease-fault", "runtime-gate-cancel", "runtime-gate-release"} {
+			if mode != "slurm" && (scenario == "expired-step" || strings.HasPrefix(scenario, "bubble-exit-")) {
 				continue
 			}
 			if strings.HasPrefix(scenario, "runtime") && mode != "local" {
@@ -261,9 +261,10 @@ case "${1:-}:${2:-}" in
  source "${1%/*}/skiff-bootstrap.sh"
  skiff_bootstrap_path "$HOME/.skiff"
  ack(){
-  if [ "$SKIFF_TEST_SCENARIO" != drain-unconfirmed ];then
-   skiff_cleanup_publish "$SKIFF_BOOTSTRAP_DIR/entrypoint" "$BUBBLE_ID" "$SKIFF_LAUNCH_NODE"
-  fi
+  case "$SKIFF_TEST_SCENARIO:$BUBBLE_ID" in
+   drain-unconfirmed:*|bubble-exit-missing-drain:2) ;;
+   *) skiff_cleanup_publish "$SKIFF_BOOTSTRAP_DIR/entrypoint" "$BUBBLE_ID" "$SKIFF_LAUNCH_NODE" ;;
+  esac
   if [ "$BUBBLE_ID" = 1 ] && [[ "$SKIFF_TEST_SCENARIO" = relay-* ]];then
    if [ "$SKIFF_TEST_SCENARIO" = relay-survivor ];then
     read -r relay_child < "/proc/$SOCAT_PID_10250/task/$SOCAT_PID_10250/children" || true
@@ -403,6 +404,7 @@ exec /bin/bash "$@"
 					await(t, ctx, filepath.Join(base, "launched"))
 				}
 				code := 1
+				var generation string
 				if scenario != "timeout" && scenario != "runtime-gate-cancel" && scenario != "full-cancel" {
 					await(t, ctx, filepath.Join(root, "kubeconfig"))
 				}
@@ -441,6 +443,25 @@ exec /bin/bash "$@"
 				case "failure":
 					code = 9
 					put(t, filepath.Join(base, "fail"), "fail", 0600)
+				case "bubble-exit-drained", "bubble-exit-missing-drain":
+					code = 143
+					claim, err := os.ReadFile(filepath.Join(root, "startup-owner", "instance"))
+					if err != nil {
+						t.Fatal(err)
+					}
+					generation = strings.TrimSpace(string(claim))
+					task, err := os.ReadFile(filepath.Join(base, "task-2"))
+					if err != nil {
+						t.Fatal(err)
+					}
+					pid, err := strconv.Atoi(strings.TrimSpace(string(task)))
+					if err != nil || pid <= 1 {
+						t.Fatalf("invalid worker PID %q: %v", task, err)
+					}
+					// Simulate Slurm stopping a worker before signaling the supervisor.
+					if err := syscall.Kill(pid, syscall.SIGTERM); err != nil {
+						t.Fatal(err)
+					}
 				}
 				done := make(chan error, 1)
 				go func() { done <- cmd.Wait() }()
@@ -507,6 +528,24 @@ exec /bin/bash "$@"
 					drain, e := os.ReadFile(filepath.Join(root, "job-results/7001.drain"))
 					if e != nil || !strings.HasPrefix(string(drain), "confirmed 7001-") {
 						t.Fatalf("stop before launch did not record confirmed drain: %v %q", e, drain)
+					}
+				}
+				if strings.HasPrefix(scenario, "bubble-exit-") {
+					cause, err := os.ReadFile(filepath.Join(root, "job-results/7001.cause"))
+					if err != nil || !strings.Contains(string(cause), "observed: bubble exited: worker\n") {
+						t.Fatalf("worker exit was not the first shutdown cause: %v %q", err, cause)
+					}
+					cleanup, err := os.ReadFile(filepath.Join(root, "job-results/7001.cleanup"))
+					if err != nil || string(cleanup) != "confirmed "+generation+"\n" {
+						t.Fatalf("unexpected host cleanup result: %v %q", err, cleanup)
+					}
+					want := "confirmed " + generation + "\n"
+					if scenario == "bubble-exit-missing-drain" {
+						want = "unconfirmed " + generation + " worker\n"
+					}
+					drain, err := os.ReadFile(filepath.Join(root, "job-results/7001.drain"))
+					if err != nil || string(drain) != want {
+						t.Fatalf("drain summary got %q (%v), want %q", drain, err, want)
 					}
 				}
 				if strings.HasPrefix(scenario, "full") {
