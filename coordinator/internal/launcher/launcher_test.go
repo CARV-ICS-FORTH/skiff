@@ -60,14 +60,21 @@ func fixtureBuilder(t *testing.T, mode string) fixture {
 	}
 	write(t, filepath.Join(root, "startup-owner/instance"), "7001-1234abcd\n", 0600)
 	write(t, filepath.Join(root, "launcher/7001.lease"), "1\n", 0600)
-	script, e := filepath.Abs("../../../scripts/skiff.sh")
-	if e != nil {
+	// The builder trusts adapters owned by this user or root only: use a copy of the
+	// scripts, as a checkout mounted into a container may belong to another user.
+	scripts := filepath.Join(base, "scripts")
+	if e := os.Mkdir(scripts, 0700); e != nil {
 		t.Fatal(e)
 	}
-	dispatcher, e := filepath.Abs("../../../scripts/skiff-launcher.sh")
-	if e != nil {
-		t.Fatal(e)
+	for _, name := range []string{"skiff.sh", "skiff-bootstrap.sh", "skiff-launcher.sh", "skiff.slurm"} {
+		b, e := os.ReadFile(filepath.Join("../../../scripts", name))
+		if e != nil {
+			t.Fatal(e)
+		}
+		write(t, filepath.Join(scripts, name), string(b), 0700)
 	}
+	script := filepath.Join(scripts, "skiff.sh")
+	dispatcher := filepath.Join(scripts, "skiff-launcher.sh")
 	log := filepath.Join(base, "calls")
 	write(t, filepath.Join(bin, "bash"), `#!/bin/bash
 if [ "${1:-}" = "$SKIFF_COORDINATOR_TEST_SCRIPT" ]; then
@@ -230,6 +237,10 @@ func TestStopAndCleanupEvidence(t *testing.T) {
 				node = "worker"
 				bubble = 2
 			}
+			// The sweep exempts this user's processes that are older than the bubble's
+			// recorded start: record one, as skiff.sh bubble does, so that unrelated
+			// processes of the test host do not make the sweep uncertain.
+			recordHostStart(t, filepath.Join(f.root, "bootstrap/7001-1234abcd"), bubble)
 			// A successful wrapper/instance-stop alone is never cleanup proof.
 			for id, k := range []lifecycle.Kind{lifecycle.InspectCleanup, lifecycle.Sweep} {
 				m := f.invoke(t, action(uint64(id+1), k, node))
@@ -368,4 +379,26 @@ func TestBuilderChecksSourcedSlurmFileEvenInLoadedModule(t *testing.T) {
 	if _, e := f.b.Build(a, filepath.Join(f.base, "action-1.json")); e == nil {
 		t.Fatal("world-writable sourced Slurm file accepted through loaded module")
 	}
+}
+
+// recordHostStart writes the bubble's host-start record, with this test process's
+// start time: every process that started before the test counts as older.
+func recordHostStart(t *testing.T, bootstrap string, bubble int) {
+	t.Helper()
+	if e := os.MkdirAll(bootstrap, 0700); e != nil {
+		t.Fatal(e)
+	}
+	boot, e := os.ReadFile("/proc/sys/kernel/random/boot_id")
+	if e != nil {
+		t.Fatal(e)
+	}
+	stat, e := os.ReadFile("/proc/self/stat")
+	if e != nil {
+		t.Fatal(e)
+	}
+	fields := strings.Fields(string(stat[strings.LastIndexByte(string(stat), ')')+2:]))
+	if len(fields) < 20 {
+		t.Fatalf("short /proc/self/stat: %q", stat)
+	}
+	write(t, filepath.Join(bootstrap, fmt.Sprintf(".host-start-%d", bubble)), strings.TrimSpace(string(boot))+" "+fields[19]+"\n", 0600)
 }

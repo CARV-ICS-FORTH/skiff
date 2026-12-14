@@ -52,6 +52,12 @@ source "$SKIFF_TEST_BOOTSTRAP_FIXTURE"
 test_publish_bootstrap
 source "\$SKIFF_TEST_BOOTSTRAP_HELPER"
 skiff_bootstrap_path "\$HOME/.skiff"
+# Record this wrapper's start as skiff.sh bubble does: the sweep skips older processes of
+# this user whose environment it cannot read, such as the test host's own.
+mkdir -p "\$SKIFF_BOOTSTRAP_DIR"
+read -r boot_id < /proc/sys/kernel/random/boot_id
+read -r stat < "/proc/\$\$/stat"; read -r -a fields <<< "\${stat##*) }"
+(umask 077; printf '%s %s\n' "\$boot_id" "\${fields[19]}" > "\$SKIFF_BOOTSTRAP_DIR/.host-start-\$1")
 trap 'if [ "\$(cat "\$HOME/.skiff/apptainer-stop" 2>/dev/null)" != fails ];then skiff_cleanup_publish "\$SKIFF_BOOTSTRAP_DIR" "\$1" "\$SKIFF_LAUNCH_NODE";fi' EXIT
 echo "stand-in bubble \$1 is up"
 [ ! -e "\$HOME/.skiff/bubble\$1-exits" ] || exit 9

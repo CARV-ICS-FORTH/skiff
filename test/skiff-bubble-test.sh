@@ -412,6 +412,8 @@ grep -q "SKIFF_TMP_DIR ($test_dir/a-file/scratch) cannot be created or written" 
 [ ! -e "$FAKE_DIR/pid" ] && [ ! -e "$FAKE_DIR/helper-args" ] && [ ! -e "$FAKE_DIR/instance-run" ] || { ls -la "$FAKE_DIR" >&2; fail "something was started before the scratch directory was checked"; }
 
 # Repeated termination while instance stop runs must not abort owner cleanup.
+# The supervisor makes the generation's bootstrap directory before it starts a bubble.
+mkdir -p "$HOME/.skiff/bootstrap/4712-deadbeef"
 run_bubble controller FAKE_HELPER=ok FAKE_DUPLICATE_TERM=1 SKIFF_JOB_INSTANCE=4712-deadbeef SKIFF_LAUNCH_NODE=duplicate-host
 kill -TERM "$BUBBLE_PID"; wait_exit; released
 [ "$EXIT_RC" = 143 ] || fail "duplicate TERM changed requested shutdown status"

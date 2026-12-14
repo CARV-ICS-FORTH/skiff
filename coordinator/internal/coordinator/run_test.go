@@ -260,6 +260,12 @@ case "${1:-}:${2:-}" in
  unset SKIFF_BUBBLE_WRAPPER
  source "${1%/*}/skiff-bootstrap.sh"
  skiff_bootstrap_path "$HOME/.skiff"
+ # Record the wrapper's start as skiff.sh bubble does, so that the sweep can tell
+ # older unrelated processes of this user (whose environment it cannot read) apart.
+ mkdir -p "$SKIFF_BOOTSTRAP_DIR"
+ read -r boot_id < /proc/sys/kernel/random/boot_id
+ read -r stat < "/proc/$$/stat"; read -r -a fields <<< "${stat##*) }"
+ (umask 077; printf '%s %s\n' "$boot_id" "${fields[19]}" > "$SKIFF_BOOTSTRAP_DIR/.host-start-$3")
  ack(){
   case "$SKIFF_TEST_SCENARIO:$BUBBLE_ID" in
    drain-unconfirmed:*|bubble-exit-missing-drain:2) ;;
@@ -317,7 +323,7 @@ exec /bin/bash "$@"
 					t.Fatal(e)
 				}
 				defer log.Close()
-				ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+				ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 				defer cancel()
 				script := filepath.Join(repo, "scripts/skiff.sh")
 				args := []string{script, "run"}

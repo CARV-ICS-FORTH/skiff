@@ -23,6 +23,10 @@ LDFLAGS := -s -w -X plaid/pkg/version.Version=$(VERSION) \
            -X plaid/pkg/version.BuildTime=$(BUILD_TIME) \
            -X plaid/pkg/version.GitCommit=$(GIT_COMMIT)
 
+# Go 1.26.11 and later refuse the -l:libX.a form that pkg/rdma uses to pick rdma-core's
+# static archives (https://go.dev/s/invalidflag); allow exactly those four archives.
+export CGO_LDFLAGS_ALLOW := -l:lib(mlx5|ibverbs|nl-route-3|nl-3)\.a
+
 all: build
 
 # plaidd is built with cgo for its InfiniBand transport (pkg/rdma) and linked statically, with
