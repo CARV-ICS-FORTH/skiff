@@ -64,6 +64,7 @@ type Handle struct {
 	cmd           *exec.Cmd
 	started, done chan struct{}
 	termSent      bool
+	waiting       bool // final group signal sent, PID may be reused by Cmd.Wait
 	startErr      error
 	exit          Exit
 	cancelled     bool
@@ -190,7 +191,7 @@ func (h *Handle) finished() bool {
 	}
 }
 func (h *Handle) signalLocked(sig syscall.Signal) error {
-	if h.cmd == nil || h.finished() {
+	if h.cmd == nil || h.waiting || h.finished() {
 		return nil
 	}
 	err := syscall.Kill(-h.cmd.Process.Pid, sig)
@@ -203,7 +204,7 @@ func (h *Handle) RequestCancel() {
 	h.mu.Lock()
 	h.cancelled = true
 	first := !h.termSent
-	if h.spec.Mode == Managed || h.cmd == nil || h.finished() {
+	if h.spec.Mode == Managed || h.cmd == nil || h.waiting || h.finished() {
 		h.mu.Unlock()
 		return
 	}
@@ -250,9 +251,12 @@ func (h *Handle) reap() {
 	// this goroutine calls Cmd.Wait. WNOWAIT observes exit without reaping it.
 	err := observeExit(h.cmd.Process.Pid)
 	h.mu.Lock()
-	defer h.mu.Unlock()
 	// No other code can have reaped this child, even if observation failed.
 	_ = h.signalLocked(syscall.SIGKILL)
+	// Fence later signals before Wait releases the PID. Pipe draining can take
+	// the full WaitDelay, and must not block cancellation of other handles.
+	h.waiting = true
+	h.mu.Unlock()
 	waitErr := h.cmd.Wait()
 	code := 0
 	if h.cmd.ProcessState != nil {
@@ -264,11 +268,13 @@ func (h *Handle) reap() {
 			}
 		}
 	}
-	if err != nil || (waitErr != nil && code == 0) {
-		if code == 0 {
-			code = 1
-		}
+	// A descendant can keep the output pipe open after a successful exit.
+	// Retain the diagnostic independently of the direct child's status.
+	if code == 0 && (err != nil || (waitErr != nil && !errors.Is(waitErr, exec.ErrWaitDelay))) {
+		code = 1
 	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
 	h.exit = Exit{Code: code, Reaped: err == nil, Err: errors.Join(err, waitErr)}
 	close(h.done)
 }

@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -37,6 +38,7 @@ type runtime struct {
 	builder        launcher.Builder
 	store          *store.Store
 	fs             *os.Root
+	workDir        string
 	live           map[string]bool
 	registry       *runner.Registry
 	gate           runner.CommitGate
@@ -101,6 +103,19 @@ func Run(c protocol.Config, executable string, out, diagnostics io.Writer) int {
 	}
 	r.fs = fs
 	defer fs.Close()
+	// Launch adapters read their action files asynchronously after Start.
+	// Own their lifetime here so removal finishes before the metadata root
+	// closes, even when shutdown ends without a Wait result for every launch.
+	r.workDir = ".operation-" + rand.Text()
+	if e := fs.Mkdir(r.workDir, 0700); e != nil {
+		fmt.Fprintln(r.err, e)
+		return 1
+	}
+	defer func() {
+		if err := fs.RemoveAll(r.workDir); err != nil {
+			fmt.Fprintln(r.err, "Could not remove coordinator work directory:", err)
+		}
+	}()
 	r.live = map[string]bool{}
 	control, e := acceptance.Open(os.Getenv("SKIFF_ACCEPTANCE_CONTROL"), c.Generation, c.Nodes)
 	if e != nil {
@@ -373,7 +388,7 @@ func (r *runtime) execute(ctx context.Context, a lifecycle.Action, b launcher.Bu
 		if !ok {
 			return r.completion(a, fmt.Errorf("unknown launch handle"))
 		}
-		exit := h.Wait(context.Background())
+		exit := r.waitAdapter(h, a.Node)
 		x := r.completion(a, nil)
 		x.result.ExitCode = exit.Code
 		if !exit.Reaped {
@@ -389,24 +404,24 @@ func (r *runtime) execute(ctx context.Context, a lifecycle.Action, b launcher.Bu
 	}
 	return r.adapter(ctx, a, b)
 }
-func (r *runtime) adapter(ctx context.Context, a lifecycle.Action, b launcher.Builder) completion {
-	// Operation data never carries credentials and is private to this supervisor.
-	token := make([]byte, 8)
-	if _, e := rand.Read(token); e != nil {
-		return r.completion(a, e)
+func (r *runtime) waitAdapter(h *runner.Handle, node string) runner.Exit {
+	exit := h.Wait(context.Background())
+	if errors.Is(exit.Err, exec.ErrWaitDelay) {
+		fmt.Fprintf(r.err, "WARNING: timed out draining adapter output on %s after exit. Output may be incomplete.\n", node)
 	}
-	name := fmt.Sprintf(".operation-%x", token)
+	return exit
+}
+
+func (r *runtime) adapter(ctx context.Context, a lifecycle.Action, b launcher.Builder) completion {
+	name := filepath.Join(r.workDir, strconv.FormatUint(a.ID, 10))
 	work := filepath.Join(r.cfg.StateDir, name)
 	e := r.fs.Mkdir(name, 0700)
 	if e != nil {
 		return r.completion(a, e)
 	}
-	cleanupWork := true
-	defer func() {
-		if cleanupWork {
-			r.fs.RemoveAll(name)
-		}
-	}()
+	if a.Kind != lifecycle.Launch {
+		defer r.fs.RemoveAll(name)
+	}
 	path := filepath.Join(work, "action.json")
 	raw, e := json.Marshal(protocol.ActionRequest{Version: protocol.Version, Action: a})
 	if e == nil {
@@ -447,11 +462,9 @@ func (r *runtime) adapter(ctx context.Context, a lifecycle.Action, b launcher.Bu
 			return x
 		}
 		if a.Kind == lifecycle.Launch {
-			cleanupWork = false
-			go func() { h.Wait(context.Background()); r.fs.RemoveAll(name) }()
 			return r.completion(a, nil)
 		}
-		exit := h.Wait(context.Background())
+		exit := r.waitAdapter(h, a.Node)
 		if !exit.Reaped || exit.Code != 0 {
 			return r.completion(a, fmt.Errorf("adapter %s exited %d: %v", a.Kind, exit.Code, exit.Err))
 		}

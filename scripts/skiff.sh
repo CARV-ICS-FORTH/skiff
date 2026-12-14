@@ -2443,7 +2443,7 @@ skiff_stop() {
 # skiff_status: the command `skiff.sh status`: the running cluster of skiff.sh start, if any
 # (succeeds only when there is one).
 skiff_status() {
-    local status=0
+    local status=0 instance job result
     skiff_launcher_running || status=$?
     case "$status" in
         0)
@@ -2453,7 +2453,22 @@ skiff_status() {
             echo "  output:     $SKIFF_RUNNING_OUTPUT"
             echo "  connect:    export KUBECONFIG=$SKIFF_STATE_DIR/kubeconfig"
             ;;
-        1) echo "No Skiff cluster of skiff.sh start is running." ;;
+        1)
+            # Slurm also holds startup-owner while running, without a launcher record.
+            if instance=$(_skiff_retained_generation); then
+                job=${instance%%-*}
+                result="$SKIFF_JOB_RESULTS_DIR/$job.cleanup"
+                if [[ -f "$result" && ! -L "$result" ]] && [[ $(< "$result") == "uncertain $instance" ]]; then
+                    echo "Cleanup of job $job is unconfirmed. Skiff retains startup-owner and blocks a new start."
+                    echo "After the hosts finish cleanup, run 'skiff.sh stop' to retry verification."
+                else
+                    echo "Job $job holds startup-owner without a launcher record. Check the Slurm allocation and job output before recovery."
+                fi
+            elif [[ -e "$SKIFF_STATE_DIR/startup-owner" || -L "$SKIFF_STATE_DIR/startup-owner" ]]; then
+                echo "Cannot verify startup-owner. Inspect the claim and job output before recovery."
+            else
+                echo "No Skiff cluster of skiff.sh start is running."
+            fi ;;
         2) echo "Skiff cluster job $SKIFF_RUNNING_JOB: its supervisor (PID $SKIFF_RUNNING_PID on $SKIFF_RUNNING_HOST) is gone; 'skiff.sh stop' removes its record." ;;
         3) echo "Launcher state cannot be trusted; inspect the record before recovery." ;;
     esac

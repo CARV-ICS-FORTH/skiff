@@ -149,6 +149,28 @@ func TestNormalExitAndCachedSingleWait(t *testing.T) {
 		t.Fatal("operation reused")
 	}
 }
+func TestWaitDelayPreservesSuccessfulExit(t *testing.T) {
+	f := childSpec(t, "ignore", Managed)
+	// A non-file sink makes os/exec copy stdout through a pipe, like the
+	// coordinator's output writer. The helper waits for EOF on stdin.
+	f.spec.Stdout = io.Discard
+	h := start(t, NewRegistry(), action(1), ctx(t), f.spec)
+	// Hold the same write end a detached descendant would inherit, without
+	// leaving an orphan process behind. The helper has not been released yet.
+	writer, err := os.OpenFile(fmt.Sprintf("/proc/%d/fd/1", h.PID()), os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer writer.Close()
+	if err := f.stdin.Close(); err != nil {
+		t.Fatal(err)
+	}
+	exit := h.Wait(ctx(t))
+	if !exit.Reaped || exit.Code != 0 || !errors.Is(exit.Err, exec.ErrWaitDelay) {
+		t.Fatalf("expected a successful child exit with a pipe timeout, got %+v", exit)
+	}
+}
+
 func TestCancellationBeforeCreationCertifiesNoChild(t *testing.T) {
 	r := NewRegistry()
 	c, cancel := context.WithCancel(context.Background())
