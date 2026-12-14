@@ -43,6 +43,29 @@ func TestBuildIdentityAndCompatibility(t *testing.T) {
 	}
 }
 
+func TestRunReportsInvalidStartupSettings(t *testing.T) {
+	for _, setting := range []struct {
+		name, limits, tooLarge string
+	}{
+		{"SKIFF_STARTUP_CONCURRENCY", "1–64", "65"},
+		{"SKIFF_BOOTSTRAP_TIMEOUT", "1–9999 seconds", "10000"},
+		{"SKIFF_IMAGE_PREPARE_TIMEOUT", "1–86400 seconds", "86401"},
+	} {
+		t.Setenv(setting.name, "")
+		for _, value := range []string{"bad", "0", setting.tooLarge} {
+			t.Run(setting.name+"/"+value, func(t *testing.T) {
+				t.Setenv(setting.name, value)
+				var out, diagnostics bytes.Buffer
+				code := run([]string{"run", "/skiff.sh", "local", "7001-1234abcd", "controller"}, &out, &diagnostics)
+				want := setting.name + " must be " + setting.limits
+				if code != 2 || out.Len() != 0 || strings.TrimSpace(diagnostics.String()) != want {
+					t.Fatalf("exit %d, stdout %q, diagnostics %q, want exit 2 with %q", code, out.String(), diagnostics.String(), want)
+				}
+			})
+		}
+	}
+}
+
 func TestCodecAndRunRequiresConfiguration(t *testing.T) {
 	var out, errout bytes.Buffer
 	if code := run([]string{"run"}, &out, &errout); code != 2 || out.Len() != 0 {

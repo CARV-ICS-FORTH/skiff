@@ -24,11 +24,13 @@ func start(args []string, out, diagnostics io.Writer) int {
 		return strconv.Atoi(s)
 	}
 	concurrency, e := value("SKIFF_STARTUP_CONCURRENCY", 8)
-	if e != nil {
+	if e != nil || concurrency < 1 || concurrency > 64 {
+		fmt.Fprintln(diagnostics, "SKIFF_STARTUP_CONCURRENCY must be 1–64")
 		return 2
 	}
 	bootstrap, e := value("SKIFF_BOOTSTRAP_TIMEOUT", 300)
-	if e != nil {
+	if e != nil || bootstrap < 1 || bootstrap > 9999 {
+		fmt.Fprintln(diagnostics, "SKIFF_BOOTSTRAP_TIMEOUT must be 1–9999 seconds")
 		return 2
 	}
 	imagePrepare, e := value("SKIFF_IMAGE_PREPARE_TIMEOUT", 600)

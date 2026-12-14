@@ -133,6 +133,19 @@ out=$(run_skiff status 2>&1) && rc=0 || rc=$?
 out=$(run_skiff stop 2>&1) && rc=0 || rc=$?
 [ "$rc" -eq 0 ] && grep -q 'No Skiff cluster of skiff.sh start is running' <<< "$out" && pass "stop with nothing running says so" || fail "stop of nothing: rc $rc: $out"
 
+# A Slurm job can hold the claim without a launcher record. A stale result
+# from a previous use of its job number must not trigger recovery advice.
+new_home slurm-status
+mkdir -p "$HOME/.skiff/startup-owner" "$HOME/.skiff/job-results"
+echo 7001-1234abcd > "$HOME/.skiff/startup-owner/instance"
+echo 'uncertain 7001-aaaaaaaa' > "$HOME/.skiff/job-results/7001.cleanup"
+out=$(run_skiff status 2>&1) && rc=0 || rc=$?
+if [[ "$rc" -eq 1 && "$out" == *"Job 7001 holds startup-owner"* && "$out" != *"skiff.sh stop"* ]]; then
+    pass "status distinguishes a possible Slurm allocation from retained cleanup"
+else
+    fail "status with a stale cleanup result: rc $rc: $out"
+fi
+
 # Explicit full mode checks once, propagating a job-scoped completion marker.
 new_home full
 out=$(SKIFF_PREFLIGHT=full run_skiff start 2>&1) || fail "full start"

@@ -479,6 +479,16 @@ exec /bin/bash "$@"
 				if cmd.ProcessState.ExitCode() != code {
 					t.Fatalf("exit %d want %d", cmd.ProcessState.ExitCode(), code)
 				}
+				// Check immediately after supervisor exit, including uncertain cleanup.
+				entries, err := os.ReadDir(root)
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, entry := range entries {
+					if strings.HasPrefix(entry.Name(), ".operation-") {
+						t.Errorf("adapter work directory survived shutdown: %s", entry.Name())
+					}
+				}
 				paths := []string{"startup-owner", "kubeconfig", "overlay-secret", "launcher/cluster", "launcher/7001.lease"}
 				if scenario == "no-ack" || scenario == "sweep-survivor" || scenario == "sweep-unavailable" || scenario == "relay-survivor" || scenario == "runtime-lease-fault" {
 					paths = paths[3:]
@@ -593,6 +603,15 @@ func verifyLateCleanupRecovery(t *testing.T, root, script string, env []string) 
 	generation := strings.TrimSpace(string(owner))
 	bootstrap := filepath.Join(root, "bootstrap", generation)
 	result := filepath.Join(root, "job-results/7001.cleanup")
+	status := exec.CommandContext(ctx, "/bin/bash", script, "status")
+	status.Env = env
+	output, statusErr := status.CombinedOutput()
+	var exit *exec.ExitError
+	if !errors.As(statusErr, &exit) || exit.ExitCode() != 1 ||
+		!strings.Contains(string(output), "Cleanup of job 7001 is unconfirmed") ||
+		!strings.Contains(string(output), "skiff.sh stop") {
+		t.Fatalf("missing recovery guidance: %v %s", statusErr, output)
+	}
 	stop := func(env []string) ([]byte, error) {
 		cmd := exec.CommandContext(ctx, "/bin/bash", script, "stop")
 		cmd.Env = env
