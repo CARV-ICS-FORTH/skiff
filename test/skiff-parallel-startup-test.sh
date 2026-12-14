@@ -359,9 +359,19 @@ echo 'PASS normal and forced stops verify instance and helper cleanup before ack
 )
 echo 'PASS interrupted image conversion preserves the cached SIF and can be retried'
 
+# The sweep skips this user's processes that started before the bubble and whose
+# environment it cannot read (another user's agent, a non-dumpable process), as a
+# real bubble records its start. Record one here so the test host's own such
+# processes do not decide the outcome; the helpers below start after it.
+record_host_start() {
+    rm -f "$SKIFF_BOOTSTRAP_DIR/.host-start-1"
+    BUBBLE_ID=1 _skiff_record_bubble_start "$BASHPID"
+}
+
 # Even an empty inventory after a successful stop cannot verify cleanup
 # while a host helper tagged for this generation and bubble survives.
 (
+    record_host_start
     SKIFF_STATE_DIR="$work/sweep-state"
     mkdir -p "$SKIFF_STATE_DIR/startup-owner"
     printf '%s\n' "$SKIFF_JOB_INSTANCE" > "$SKIFF_STATE_DIR/startup-owner/instance"
@@ -392,6 +402,7 @@ echo 'PASS sweep rejects a surviving helper and leaves unrelated processes alone
 
 # An SSH transport can disappear while its detached bubble wrapper is draining.
 (
+    record_host_start
     SKIFF_STATE_DIR="$work/disconnected-state"
     SKIFF_LAUNCHER_DIR="$SKIFF_STATE_DIR/launcher"
     SKIFF_JOB_ID=${SKIFF_JOB_INSTANCE%%-*}
@@ -443,6 +454,7 @@ DRAIN
     [ "$(skiff_sweep_bubble 1 node-a)" = "$SKIFF_JOB_INSTANCE 1 node-a" ]
     [ -e "$SKIFF_TEST_DRAIN/stop-called" ]
 )
+rm -f "$SKIFF_BOOTSTRAP_DIR/.host-start-1"
 echo 'PASS sweep defers instance stop while a disconnected host wrapper drains'
 
 (
