@@ -309,7 +309,12 @@ case "${1:-}:${2:-}" in
   SKIFF_ROLE=node bubble_start_socat_relays
  fi
  touch "$SKIFF_TEST_BASE/launched"
- while [ "$(cut -d' ' -f1 "$SKIFF_LEASE" 2>/dev/null)" != stop ];do
+ # Read the lease with a builtin, not $(...): bash 5.2 can lose the TERM trap
+ # (a spurious "unexpected EOF" syntax error) when the signal arrives while it
+ # parses a command substitution, and the bubble then never acknowledges.
+ while :;do
+  lease=;{ read -r lease _ < "$SKIFF_LEASE"; } 2>/dev/null
+  [ "$lease" != stop ] || break
   if [ -e "$SKIFF_TEST_BASE/fail" ] && { [ "$SKIFF_TEST_MODE" = local ] || [ "$BUBBLE_ID" = 2 ]; };then ack;exit 9;fi
   sleep 0.01
  done

@@ -89,7 +89,9 @@ if [ "${1:-}" = "$SKIFF_COORDINATOR_TEST_SCRIPT" ]; then
    echo "$$" > "$HOME/.skiff/task.pid"
    echo "started:$3:$SKIFF_ROLE:${NOT_ALLOWED:-}:${SLURM_JOB_ID:-}"
    trap 'exit 143' TERM INT
-   while [ "$(cut -d' ' -f1 "$SKIFF_LEASE" 2>/dev/null)" != stop ]; do sleep 0.01; done
+   # A builtin read, not $(...): bash 5.2 can lose a TERM that arrives while it
+   # parses a command substitution (see the coordinator's run_test.go).
+   while lease=; { read -r lease _ < "$SKIFF_LEASE"; } 2>/dev/null; [ "$lease" != stop ]; do sleep 0.01; done
    exit 143 ;;
  esac
 fi
